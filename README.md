@@ -76,6 +76,7 @@ agents:
   - name: Claude
     cmd: claude
     args: ["--dangerously-skip-permissions"]
+    description: everyday coding   # optional; shown by the CLI (`mmux ls`) so agents pick the right one
 ```
 
 ```yaml
