@@ -16,6 +16,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -374,6 +375,10 @@ pub struct SessionInfo {
     /// the agent's screen to settle).
     #[serde(default)]
     pub input_pending: bool,
+    /// For an agent: its template's `description:` (what the preset is for), when the
+    /// config gives one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     /// The session that started this one through the control socket, while it's
     /// still around.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -382,6 +387,34 @@ pub struct SessionInfo {
     /// indent. Only `ls` fills it in.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub nest: usize,
+}
+
+/// A `description:` folded onto one line (a YAML block scalar may span several), for
+/// the human-readable CLI. JSON carries the text as written.
+pub fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Agent templates as the CLI prints them after a `…:` label. With no descriptions it's
+/// the familiar inline ` A, B`; once any template has one, it's a line per template —
+/// `\n{indent}Name — description` (or just `Name`) — in config order, so an agent can
+/// read off which preset is for what.
+pub fn template_list<'a>(
+    templates: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+    indent: &str,
+) -> String {
+    let templates: Vec<_> = templates.into_iter().collect();
+    if templates.iter().all(|(_, d)| d.is_none()) {
+        let names: Vec<&str> = templates.iter().map(|(n, _)| *n).collect();
+        return format!(" {}", names.join(", "));
+    }
+    templates
+        .iter()
+        .map(|(name, d)| match d {
+            Some(d) => format!("\n{indent}{name} — {}", one_line(d)),
+            None => format!("\n{indent}{name}"),
+        })
+        .collect()
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -413,6 +446,10 @@ pub struct ProjectInfo {
     pub active: bool,
     /// Agent templates `new agent` accepts here.
     pub agents: Vec<String>,
+    /// Those templates' `description:`s, keyed by name — only the ones that have one
+    /// (`agents` keeps the config order). Absent from an older server's answer.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agent_descriptions: BTreeMap<String, String>,
     /// For a worktree: the directory of the checkout it was cut from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_of: Option<String>,

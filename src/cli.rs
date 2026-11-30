@@ -127,7 +127,12 @@ fn check() -> Result<()> {
             cfg.processes.len()
         );
         for a in &cfg.agents {
-            println!("  agent   {:<16} {} {:?}", a.name, a.cmd, a.args);
+            let about = a
+                .description
+                .as_deref()
+                .map(|d| format!("  — {}", crate::control::one_line(d)))
+                .unwrap_or_default();
+            println!("  agent   {:<16} {} {:?}{about}", a.name, a.cmd, a.args);
         }
         for p in &cfg.processes {
             let stop = p
@@ -270,6 +275,8 @@ PROJECT FILE — ./mmux.yaml
         - name: Claude                 # label shown in the sidebar
           cmd: claude                  # executable on your PATH
           args: ["--dangerously-skip-permissions"]
+          # description: everyday coding   # optional, CLI-only: tells agents driving
+          #                                 #   mmux which template is for what
           # cwd: .                      # optional, relative to the project directory
           # env: {{ KEY: value }}        # optional environment overrides
 
@@ -471,7 +478,8 @@ FIELD REFERENCE
                 · notifications (optional) · auto-update (optional) · worktrees (optional)
                 · control (optional — see CONTROL)
                 · workspace (optional manifest with folders[] — see WORKSPACES)
-    agent       name* · cmd* · args[] · cwd · env{{}}
+    agent       name* · cmd* · args[] · cwd · env{{}} · description (CLI-only: shown by
+                `mmux ls`/`status`/`check` and `new agent` errors, never in the TUI)
     process     name* · cmd* · args[] · cwd · env{{}} · autostart (bool)
                 · stop (shell line run in the dir when stopped/quit, not on restart)
     git-panel   enabled (bool, default true; the panel is automatic for git repos)

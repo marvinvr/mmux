@@ -27,7 +27,8 @@ human's sidebar, and they can open and take over any session.
 ## Verbs
 
 ```sh
-mmux ls                              # projects (+ agent templates) and sessions: id kind name state title
+mmux ls                              # projects (+ agent templates, `Name — description`) and sessions:
+                                     #   id kind name state title [— template description]
 mmux status s12                      # state, title, last ~5 non-empty screen lines
 mmux read "Dev server" -n 80         # last 80 lines of output (default 200, -n 0 = all)
 mmux last s12                        # an agent's last reply (Claude/Codex/Pi/Grok: from transcript)
@@ -68,6 +69,10 @@ mmux reload                          # reload the config live, like R — after 
 - Flags may go anywhere; use `--` before text that starts with a dash: `mmux send s3 -- --help`.
 - `keys`: a recognised key name is pressed, any other word is typed as text.
 - `--prompt` is for `new agent`, `--cmd` for `new terminal`; the other combination is refused.
+- **Pick the template by its description.** `mmux ls` lists each project's templates under
+  `new agent:`; when the config gives them a `description:` they read `Name — what it's for`, one per
+  line (JSON: the project's `agent_descriptions`). Use those to choose `new agent <template>` /
+  `--agent <template>`; with none, the first template is the default.
 - **Avoid pagers in terminals you drive.** A command that opens `less` swallows every later `send`.
   Use `git --no-pager log`, or prefix the command: `mmux new terminal --cmd "PAGER=cat git log -5"`.
 - **`stop` on an agent or terminal closes it** (same as `close`). Only processes stop in place.

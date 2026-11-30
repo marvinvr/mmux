@@ -11,8 +11,8 @@
 
 use crate::agent::Turn;
 use crate::control::{
-    self, CallError, Cmd, CommitDone, CommitThen, Done, LastInfo, Listing, NewKind, ReadOut,
-    ReloadDone, Reply, Request, Response, SessionInfo, StatusInfo, WorktreeDone,
+    self, CallError, Cmd, CommitDone, CommitThen, Done, LastInfo, Listing, NewKind, ProjectInfo,
+    ReadOut, ReloadDone, Reply, Request, Response, SessionInfo, StatusInfo, WorktreeDone,
 };
 use anyhow::{bail, Result};
 use serde_json::Value;
@@ -1001,7 +1001,7 @@ fn print_human(a: &Args, resp: Response) -> Result<()> {
                 }
                 println!("{head}");
                 if !p.agents.is_empty() {
-                    println!("  new agent: {}", p.agents.join(", "));
+                    println!("  new agent:{}", new_agent_list(p));
                 }
                 for s in l.sessions.iter().filter(|s| s.project_dir == p.dir) {
                     println!("  {}{}", "  ".repeat(s.nest), row(s));
@@ -1015,6 +1015,9 @@ fn print_human(a: &Args, resp: Response) -> Result<()> {
             println!("state: {}", state_word(&s));
             if let Some(t) = &i.title {
                 println!("title: {t}");
+            }
+            if let Some(d) = &i.description {
+                println!("description: {}", crate::control::one_line(d));
             }
             if let Some(n) = &i.needs_input {
                 let p = n.prompt.as_ref();
@@ -1074,22 +1077,37 @@ fn print_human(a: &Args, resp: Response) -> Result<()> {
     Ok(())
 }
 
-/// One `ls` row: id, kind, name, state, title.
+/// A project's agent templates for `ls`'s `new agent:` line — see
+/// [`crate::control::template_list`].
+fn new_agent_list(p: &ProjectInfo) -> String {
+    crate::control::template_list(
+        p.agents
+            .iter()
+            .map(|n| (n.as_str(), p.agent_descriptions.get(n).map(String::as_str))),
+        "    ",
+    )
+}
+
+/// One `ls` row: id, kind, name, state, title — and, for an agent whose template has
+/// one, ` — description`.
 fn row(s: &SessionInfo) -> String {
     let mut title: String = s.title.clone().unwrap_or_default();
     if title.chars().count() > 60 {
         title = title.chars().take(59).collect::<String>() + "…";
     }
-    format!(
+    let row = format!(
         "{:<5} {:<8} {:<20} {:<11} {}",
         s.id,
         s.kind,
         s.name,
         state(s),
         title
-    )
-    .trim_end()
-    .to_string()
+    );
+    let row = row.trim_end();
+    match &s.description {
+        Some(d) => format!("{row} — {}", crate::control::one_line(d)),
+        None => row.to_string(),
+    }
 }
 
 /// Why a `wait` that ran out of time was still holding on, when it was background
@@ -1150,7 +1168,10 @@ workspace member, or a worktree), or the one it runs inside ($MMUX_SOCKET).
 -C <dir> picks another. --json prints the raw response instead of text.
 
     mmux ls                         Projects and sessions (id, kind, name, state, title;
-                                    one an agent started is indented under it)
+                                    one an agent started is indented under it). Under
+                                    each project, `new agent:` lists its templates —
+                                    one `Name — description` per line once any has a
+                                    config `description:`; agent rows end in theirs
     mmux status <t>                 One session: state, title, last lines of its screen
     mmux read <t> [-n N]            Last N lines of output (default 200, 0 = all)
     mmux send <t> <text…>           Type text, then press Enter (--no-enter: don't).
@@ -1544,9 +1565,73 @@ mod tests {
             background_idle_ms: None,
             worked_since_input: worked,
             input_pending: false,
+            description: None,
             parent: None,
             nest: 0,
         }
+    }
+
+    fn project(agents: &[(&str, Option<&str>)]) -> ProjectInfo {
+        ProjectInfo {
+            name: "p".into(),
+            dir: "/p".into(),
+            active: true,
+            agents: agents.iter().map(|(n, _)| n.to_string()).collect(),
+            agent_descriptions: agents
+                .iter()
+                .filter_map(|(n, d)| Some((n.to_string(), (*d)?.to_string())))
+                .collect(),
+            worktree_of: None,
+            scheduled_commit: None,
+        }
+    }
+
+    #[test]
+    fn new_agent_line_stays_inline_without_descriptions() {
+        let p = project(&[("Claude", None), ("Codex", None)]);
+        assert_eq!(
+            format!("  new agent:{}", new_agent_list(&p)),
+            "  new agent: Claude, Codex"
+        );
+    }
+
+    #[test]
+    fn new_agent_lists_one_template_per_line_in_config_order() {
+        let p = project(&[
+            ("Fable Medium", Some("everyday coding\n  and  reviews")),
+            ("Codex", None),
+            ("Opus High", Some("hard debugging")),
+        ]);
+        assert_eq!(
+            format!("  new agent:{}", new_agent_list(&p)),
+            "  new agent:\n    Fable Medium — everyday coding and reviews\n    Codex\n    Opus High — hard debugging"
+        );
+    }
+
+    #[test]
+    fn rows_and_json_carry_the_template_description() {
+        let mut s = agent(false, 5000, None, false);
+        assert!(!row(&s).contains('—'));
+        assert!(serde_json::to_value(&s)
+            .unwrap()
+            .get("description")
+            .is_none());
+        s.description = Some("everyday coding".into());
+        assert!(row(&s).ends_with("idle — everyday coding"), "{}", row(&s));
+        assert_eq!(
+            serde_json::to_value(&s).unwrap()["description"],
+            "everyday coding"
+        );
+        // JSON only gains a field: names stay a plain list, descriptions sit beside.
+        let p = project(&[("A", Some("x")), ("B", None)]);
+        let v = serde_json::to_value(&p).unwrap();
+        assert_eq!(v["agents"], serde_json::json!(["A", "B"]));
+        assert_eq!(v["agent_descriptions"], serde_json::json!({"A": "x"}));
+        // …and an older server's answer, without it, still parses.
+        let mut old = v.clone();
+        old.as_object_mut().unwrap().remove("agent_descriptions");
+        let back: ProjectInfo = serde_json::from_value(old).unwrap();
+        assert!(back.agent_descriptions.is_empty());
     }
 
     #[test]

@@ -241,6 +241,12 @@ pub fn worktree_copy_list(cfg: Option<&WorktreeConfig>) -> Vec<String> {
 pub struct AgentDef {
     pub name: String,
     pub cmd: String,
+    /// What this template is for, in a line — shown only by the CLI (`mmux ls`, `new
+    /// agent` errors, `--json`) so agents driving mmux pick the right preset. Never
+    /// rendered in the TUI, and not part of the launch [`Recipe`](crate::app::Recipe),
+    /// so editing it doesn't count as a changed launcher on reload.
+    #[serde(default)]
+    pub description: Option<String>,
     #[serde(default)]
     pub args: Vec<String>,
     /// Working directory, relative to the config dir (default: the config dir).
@@ -828,6 +834,8 @@ pub struct AgentDraft {
     pub name: String,
     pub cmd: String,
     pub args: Vec<String>,
+    /// Carried through a rewrite so the manager never drops a hand-written one.
+    pub description: Option<String>,
 }
 
 /// Split a typed command line ("npm run dev") into `(cmd, args)`, honouring simple
@@ -1042,6 +1050,39 @@ mod tests {
     }
 
     #[test]
+    fn agent_description_is_optional_and_merges_with_its_entry() {
+        // Old configs (no `description:`) keep parsing.
+        let old = cfg("agents:\n  - name: Claude\n    cmd: claude\n");
+        assert_eq!(old.agents[0].description, None);
+        let base = cfg(concat!(
+            "agents:\n",
+            "  - name: Fable Medium\n    cmd: claude\n    description: everyday coding\n",
+            "  - name: Codex\n    cmd: codex\n    description: \"second opinion: reviews\"\n",
+        ));
+        let project = cfg(concat!(
+            "agents:\n",
+            "  - name: Codex\n    cmd: codex\n    description: this repo's refactors\n",
+            "  - name: Local\n    cmd: llm\n",
+        ));
+        let merged = merge(Some(base), project);
+        let got: Vec<(&str, Option<&str>)> = merged
+            .agents
+            .iter()
+            .map(|a| (a.name.as_str(), a.description.as_deref()))
+            .collect();
+        // Config order (global first, then project additions); the project's same-named
+        // entry wins — description included.
+        assert_eq!(
+            got,
+            [
+                ("Fable Medium", Some("everyday coding")),
+                ("Codex", Some("this repo's refactors")),
+                ("Local", None),
+            ]
+        );
+    }
+
+    #[test]
     fn merge_workspace_comes_from_the_project_only() {
         let base = || cfg("workspace:\n  folders:\n    - ../g1\n");
         // A global `workspace:` never leaks onto a project…
@@ -1105,6 +1146,17 @@ mod tests {
         // Claude keeps its cmd (not restated) but takes the new args.
         assert_eq!(cfg.agents[0].cmd, "claude");
         assert_eq!(cfg.agents[0].args, vec!["--new"]);
+    }
+
+    #[test]
+    fn deep_merge_local_override_can_set_just_a_description() {
+        let merged = deep(
+            "agents:\n  - name: Claude\n    cmd: claude\n    description: old\n",
+            "agents:\n  - name: Claude\n    description: new\n",
+        );
+        let cfg: Config = serde_yaml::from_value(merged).unwrap();
+        assert_eq!(cfg.agents[0].cmd, "claude");
+        assert_eq!(cfg.agents[0].description.as_deref(), Some("new"));
     }
 
     #[test]

@@ -406,6 +406,12 @@ impl App {
             dir: p.dir.to_string_lossy().into_owned(),
             active: pi == self.active,
             agents: p.cfg.agents.iter().map(|a| a.name.clone()).collect(),
+            agent_descriptions: p
+                .cfg
+                .agents
+                .iter()
+                .filter_map(|a| Some((a.name.clone(), a.description.clone()?)))
+                .collect(),
             worktree_of: p
                 .worktree
                 .as_ref()
@@ -476,6 +482,7 @@ impl App {
                 .parent
                 .and_then(|p| self.sessions.iter().find(|c| c.id == p))
                 .map(Session::handle),
+            description: self.template_description(i),
             nest: 0,
         }
     }
@@ -1281,6 +1288,23 @@ To go ahead, run the same command again with --confirm."
         }
     }
 
+    /// Agent session `i`'s template `description:` — matched by the instance name's
+    /// base (`Claude #2` → `Claude`), the same link a reload uses.
+    fn template_description(&self, i: usize) -> Option<String> {
+        let s = &self.sessions[i];
+        if s.kind != Kind::Agent {
+            return None;
+        }
+        let (base, _) = super::persist::split_instance(&s.name)?;
+        self.projects[s.project]
+            .cfg
+            .agents
+            .iter()
+            .find(|a| a.name == base)?
+            .description
+            .clone()
+    }
+
     /// Which of project `pi`'s agent templates `new agent` means: the named one (by
     /// name, or by command like `claude`), else the first.
     fn agent_template(&self, pi: usize, spec: Option<&str>) -> Result<usize, String> {
@@ -1307,13 +1331,14 @@ To go ahead, run the same command again with --confirm."
             })
             .ok_or_else(|| {
                 format!(
-                    "no agent “{spec}” in {} — one of: {}",
+                    "no agent “{spec}” in {} — one of:{}",
                     self.projects[pi].label(),
-                    agents
-                        .iter()
-                        .map(|a| a.name.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    crate::control::template_list(
+                        agents
+                            .iter()
+                            .map(|a| (a.name.as_str(), a.description.as_deref())),
+                        "  ",
+                    )
                 )
             })
     }

@@ -28,7 +28,8 @@ The project file is layered on top of the global one, and **project values win**
   that sets only `enabled: true` does **not** inherit the global `mechanism`/`throttle_secs` — unset
   sub-fields fall back to their built-in defaults, not to the global value.)
 - `agents` and `processes` — merged **by name**: a project entry with the same `name` replaces
-  the global one; otherwise it is appended.
+  the global one (all of it — restate a `description` you want to keep); otherwise it is
+  appended. Order is config order: global entries first, then the project's new ones.
 - `workspace` — project-layer only. A `workspace:` in the global file is ignored, because a
   manifest belongs to one launch directory and must not turn every project into the same bundle.
 - A relative `cwd` always resolves against the **project** directory — even for an agent or
@@ -83,9 +84,11 @@ agents:
   - name: Claude
     cmd: claude
     args: ["--dangerously-skip-permissions"]
+    description: everyday coding — the default
   - name: Codex
     cmd: codex
     args: ["--dangerously-bypass-approvals-and-sandbox"]
+    description: second opinions and code review
 ```
 
 `./mmux.yaml` (per-project — just this directory's bits):
@@ -144,6 +147,7 @@ session goes away.
 | `args` | list of strings | Defaults to `[]`. |
 | `cwd` | string | Relative to the project directory, including global definitions, workspace members and worktrees; absolute paths stay absolute. Defaults to the project directory. |
 | `env` | map | Environment overrides. |
+| `description` | string | Optional. What this template is for, in a line — for **AI agents driving mmux through the CLI**, so they pick the right one. Shown only by the CLI, never in the TUI: `mmux ls` (under `new agent:`, one `Name — description` per line, and after each running agent's row), `mmux status`, `mmux check`, the error for an unknown `new agent` template, and `--json` (`agent_descriptions` on a project, `description` on an agent session). Merges like any other field: a project entry or `mmux.local.yml` can override it. The agent manager (`a`, `mmux agents`) keeps it when it rewrites the list. |
 
 **Built-in presets.** mmux ships presets for the common harnesses — **Claude** (`claude`),
 **Codex** (`codex`), **Pi** (`pi`), **Gemini** (`gemini`), **Amp** (`amp`), **opencode**

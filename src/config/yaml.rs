@@ -298,13 +298,17 @@ fn render_agents_block(agents: &[AgentDraft]) -> String {
 
 /// Render one `agents:` list item at the given indent, matching the hand-written style
 /// (unquoted scalars where safe, quoted args). `args` is always emitted — even `[]` —
-/// so an agent cycled back to normal mode reads clearly as "no flags".
+/// so an agent cycled back to normal mode reads clearly as "no flags"; `description` only
+/// when there is one.
 pub(crate) fn render_agent_item(a: &AgentDraft, indent: usize) -> String {
     let ind = " ".repeat(indent);
     let sub = " ".repeat(indent + 2);
     let mut s = format!("{ind}- name: {}\n", yaml_scalar(&a.name));
     s.push_str(&format!("{sub}cmd: {}\n", yaml_scalar(&a.cmd)));
     s.push_str(&format!("{sub}args: {}\n", yaml_args(&a.args)));
+    if let Some(d) = a.description.as_deref().filter(|d| !d.trim().is_empty()) {
+        s.push_str(&format!("{sub}description: {}\n", yaml_scalar(d)));
+    }
     s
 }
 
@@ -691,10 +695,13 @@ const STARTER: &str = r#"# mmux project config.
 # title the program sets, and a red dot appears when it rings the bell.
 # More harnesses ship as presets (Pi, Gemini, Amp, opencode, Grok) — add/remove them
 # any time with `mmux agents` or the sidebar's `a` key (both edit your global config).
+# An optional `description:` says what a template is for — shown only by the CLI
+# (`mmux ls`), so agents that drive mmux pick the right one.
 agents:
   - name: Claude
     cmd: claude
     args: ["--dangerously-skip-permissions"]
+    # description: everyday coding
   - name: Codex
     cmd: codex
     args: ["--dangerously-bypass-approvals-and-sandbox"]
@@ -942,7 +949,23 @@ mod tests {
             name: name.into(),
             cmd: cmd.into(),
             args: args.iter().map(|s| s.to_string()).collect(),
+            description: None,
         }
+    }
+
+    #[test]
+    fn agent_description_round_trips_through_the_writer() {
+        // A rewrite (agent manager, wizard) must keep a hand-written description, even
+        // one full of YAML-significant characters.
+        let mut a = ag("Fable Medium", "claude", &[]);
+        a.description = Some("default: everyday coding # fast — not for reviews".into());
+        let text = render_agents_block(&[a, ag("Plain", "x", &[])]);
+        let cfg: super::super::Config = serde_yaml::from_str(&text).unwrap();
+        assert_eq!(
+            cfg.agents[0].description.as_deref(),
+            Some("default: everyday coding # fast — not for reviews")
+        );
+        assert_eq!(cfg.agents[1].description, None);
     }
 
     #[test]

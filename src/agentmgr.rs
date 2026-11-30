@@ -56,6 +56,9 @@ pub(crate) struct Row {
     pub installed: bool,
     /// The agent's args — seeded from the existing config entry, else empty.
     pub args: Vec<String>,
+    /// The existing entry's `description:`, carried through a save untouched (the
+    /// manager never shows or edits it — it's a CLI-only field).
+    pub description: Option<String>,
 }
 
 impl Row {
@@ -164,6 +167,7 @@ impl AgentManager {
                     enabled: existing.is_some(),
                     installed: on_path(p.cmd),
                     args: existing.map(|a| a.args.clone()).unwrap_or_default(),
+                    description: existing.and_then(|a| a.description.clone()),
                 }
             })
             .collect();
@@ -174,6 +178,7 @@ impl AgentManager {
                 name: a.name,
                 cmd: a.cmd,
                 args: a.args,
+                description: a.description,
             })
             .collect();
         AgentManager {
@@ -200,6 +205,7 @@ impl AgentManager {
                     enabled: installed,
                     installed,
                     args: Vec::new(),
+                    description: None,
                 }
             })
             .collect();
@@ -251,6 +257,7 @@ impl AgentManager {
                 name: r.name.to_string(),
                 cmd: r.cmd.to_string(),
                 args: r.args.clone(),
+                description: r.description.clone(),
             })
             .collect();
         for c in &self.custom {
@@ -258,6 +265,7 @@ impl AgentManager {
                 name: c.name.clone(),
                 cmd: c.cmd.clone(),
                 args: c.args.clone(),
+                description: c.description.clone(),
             });
         }
         out
@@ -293,6 +301,7 @@ mod tests {
             enabled,
             installed: true,
             args: args.iter().map(|s| s.to_string()).collect(),
+            description: None,
         }
     }
 
@@ -360,6 +369,7 @@ mod tests {
                 name: "MyBot".into(),
                 cmd: "mybot".into(),
                 args: vec![],
+                description: Some("my bot".into()),
             }],
             cursor: 0,
         };
@@ -368,5 +378,7 @@ mod tests {
         // Disabled Codex is dropped; the custom agent is preserved after the presets.
         assert_eq!(names, ["Claude", "MyBot"]);
         assert_eq!(d[0].args, vec!["--dangerously-skip-permissions"]);
+        // A custom agent's description survives the rewrite.
+        assert_eq!(d[1].description.as_deref(), Some("my bot"));
     }
 }

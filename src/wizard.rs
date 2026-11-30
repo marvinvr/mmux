@@ -51,6 +51,7 @@ struct Agent {
     name: String,
     cmd: String,
     args: Vec<String>,
+    description: Option<String>,
 }
 
 /// A chosen start command (an mmux "process"), ready to render into YAML.
@@ -630,6 +631,7 @@ fn ask_agents() -> Result<Vec<Agent>> {
             name: d.name,
             cmd: d.cmd,
             args: d.args,
+            description: d.description,
         })
         .collect())
 }
@@ -754,6 +756,7 @@ fn agent_items(agents: &[Agent]) -> String {
             name: a.name.clone(),
             cmd: a.cmd.clone(),
             args: a.args.clone(),
+            description: a.description.clone(),
         };
         s.push_str(&config::render_agent_item(&draft, 2));
     }
@@ -811,6 +814,7 @@ fn write_project(
                 name: a.name.clone(),
                 cmd: a.cmd.clone(),
                 args: a.args.clone(),
+                description: a.description.clone(),
             })
             .collect();
         let processes: Vec<config::ProcessDraft> = processes
@@ -993,6 +997,7 @@ mod tests {
             name: name.into(),
             cmd: cmd.into(),
             args: args.iter().map(|s| s.to_string()).collect(),
+            description: None,
         }
     }
 
