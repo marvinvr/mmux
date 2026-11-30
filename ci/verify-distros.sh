@@ -57,7 +57,9 @@ run() {
 }
 
 run alpine:latest       "apk add --no-cache curl tar >/dev/null"
-run ubuntu:20.04        "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl tar ca-certificates >/dev/null"
+# Old glibc (Ubuntu 20.04) via an image that already ships curl: no apt mirror in the path,
+# archive.ubuntu.com is often unreachable from GitHub runners.
+run buildpack-deps:focal-curl "true"
 run debian:stable-slim  "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl tar ca-certificates >/dev/null"
 run fedora:latest       "dnf install -y -q tar >/dev/null 2>&1 || true"
 
