@@ -175,7 +175,7 @@ jobs:
           merge-multiple: true
       - uses: actions/setup-node@v4
         with:
-          node-version: "24"
+          node-version: "26"
           registry-url: "https://registry.npmjs.org"
       # Trusted Publishing needs npm >= 11.5.1.
       - name: Update npm
