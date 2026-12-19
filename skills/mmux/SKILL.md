@@ -17,8 +17,10 @@ human's sidebar, and they can open and take over any session.
 - **Inside an mmux pane** you get `MMUX_SOCKET` (your mmux), `MMUX_SESSION` (your own id, e.g. `s7`),
   `MMUX_PROJECT` (your project's directory) and `MMUX_DEPTH`. Commands talk to your own mmux.
 - **Outside**, a command finds the mmux for the current directory (a project, a workspace member, or
-  a worktree). `-C <dir>` picks another, and also counts as your directory for choosing a project
-  (bare names, `new`). If none is running, the error lists the running ones.
+  a worktree). When that directory is outside every running session and exactly one mmux is running,
+  the command uses that one. With several running, the error names them. `-C <dir>` picks that
+  directory's own session, and also counts as your directory for choosing a project (bare names,
+  `new`). A `-C` directory with no session of its own still errors. With none running, the error says so.
 - **Targets `<t>`**: an id (`s12`, stable while the session lives — prefer it), a name (`"Claude #2"`;
   case and spaces ignored, so `claude#2` works, as does a unique prefix), `project/name` when a name
   exists in several projects, or `self` (the pane you run in; only inside that mmux). An ambiguous
@@ -45,8 +47,11 @@ mmux start TestFlight --wait --tail 40 -t 1h -C ~/project  # wait for a script's
 mmux stop "Dev server" [--force]     # process: stop in place (runs its stop: teardown)
 mmux close s12 [--force]             # agent/terminal: close for good (busy => refused without --force)
 mmux close self                      # close your own pane (no --force needed)
-mmux wait s12 [-t 10m] [--settle 1.5s] [--idle|--exit]   # until the agent is done (default) / ended
+mmux wait s12 [-t 10m] [--settle 1.5s] [--idle|--exit] [--last]
+                                     #   until the agent is done (default) / ended
                                      #   exit 3 = it needs input (see "Answering an agent")
+                                     #   --last prints `mmux last`'s reply after a success;
+                                     #   exit 3/2/4 print the same report as without it
                                      #   done includes its background agents/shells/monitors;
                                      #   --no-background returns at its idle prompt
 mmux wait TestFlight --tail 40        # processes always wait for exit; 0 success, 4 failure
@@ -101,7 +106,7 @@ mmux ask --close "one-off question"                       # close the helper aft
 ```
 The helper's id goes to stderr (`mmux: asked s14 Claude #3 — waiting for its reply`) so you can
 follow up with `--to`. It stays in the sidebar unless `--close`. On timeout (`-t`, default 10m) `ask`
-exits 2 and leaves it working: `mmux wait s14 && mmux last s14` picks it back up. If the helper
+exits 2 and leaves it working: `mmux wait s14 --last` picks it back up. If the helper
 stops to ask something, `ask` exits 3 like `wait` (below).
 
 **Long waits: run them in the background**
@@ -111,8 +116,8 @@ foreground command limit is usually shorter (Claude Code: 2 minutes by default, 
 blocking call holds up your turn. If your harness can run a command in the background and wake you
 when it exits (Claude Code: Bash with `run_in_background: true`), do that, with a `-t` longer
 than the work. You stay free to work, and the helper's reply arrives as the command's output. If a
-blocking call gets killed anyway, the helper keeps working: `mmux wait <id> && mmux last <id>`
-picks it back up.
+blocking call gets killed anyway, the helper keeps working: `mmux wait <id> --last`
+picks it back up (the reply follows the status line; exit 3 is still the question).
 
 ```sh
 # Second opinion while you keep working: one background command, woken with the review.
@@ -123,22 +128,21 @@ mmux ask -t 1h --agent codex "review src/parser.rs for edge cases; list concrete
 # so you're woken by each one as it finishes, with its reply.
 mmux new agent claude --prompt "add tests for src/parser.rs"           # s14 Claude #3 — started …
 mmux new agent codex --prompt "document the new --strict flag in docs/"   # s15 Codex #1 — started …
-mmux wait s14 -t 1h && mmux last s14     # background
-mmux wait s15 -t 1h && mmux last s15     # background
+mmux wait s14 --last -t 1h               # background; reply follows the status
+mmux wait s15 --last -t 1h               # background
 ```
 
 **Step by step instead of `ask`**
 ```sh
 mmux new agent claude --prompt "add tests for src/parser.rs"   # prints: s14 Claude #3 — started …
-mmux wait s14 -t 20m                 # long: in the background (see above)
-mmux last s14
+mmux wait s14 --last -t 20m            # long: in the background (see above)
 ```
 
 **Parallel work in an isolated checkout**
 ```sh
 mmux worktree new fix-auth --prompt "fix the login redirect bug, commit when done"
 # prints: created ⑂ fix-auth … / project: fix-auth <checkout dir> / agent: s15 Claude #1
-mmux wait s15 -t 30m && mmux last s15     # in the background
+mmux wait s15 --last -t 30m               # in the background; reply follows the status
 mmux worktree rm fix-auth            # after it's merged or pushed
 ```
 The `project:` line (`--json`: `data.project.dir`) is the checkout, for your own `git -C`. A
@@ -189,7 +193,7 @@ mmux answer s14 no                   # the first choice starting with "No"
 mmux answer s14 "don't ask"          # the one choice whose label contains this text
 mmux answer s14 "use the v2 API"     # no choices on screen: typed as a reply + Enter
 mmux answer s14 continue             # an optionless notice: presses its Enter
-mmux wait s14 -t 30m && mmux last s14
+mmux wait s14 --last -t 30m          # finished: the reply. Exit 3 still prints asks:/choices:
 ```
 Text that matches no choice, or several, is refused with the list of choices (to type free text
 into a menu, use `send`). Claude's folder-trust dialog (`❯ No, exit` / `Yes, I trust this folder`,

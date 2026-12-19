@@ -79,9 +79,20 @@ fn status_response() -> Option<Value> {
 }
 
 fn last_response() -> Option<Value> {
+    last_screen("the answer")
+}
+
+fn last_screen(text: &str) -> Option<Value> {
     Some(json!({"ok": true, "data": {
-        "id": "s1", "name": "Claude #1", "cwd": "/tmp", "screen": "the answer"
+        "id": "s1", "name": "Claude #1", "cwd": "/tmp", "screen": text
     }}))
+}
+
+fn json_docs(bytes: &[u8]) -> Vec<Value> {
+    serde_json::Deserializer::from_slice(bytes)
+        .into_iter::<Value>()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap_or_else(|e| panic!("json: {e}; {}", String::from_utf8_lossy(bytes)))
 }
 
 fn unknown_response() -> Option<Value> {
@@ -103,6 +114,42 @@ fn notice_blocked_agent() -> Option<Value> {
         },
         "screen": ["Enter to continue · Esc to cancel"]
     });
+    data["status_line"] = json!([]);
+    Some(json!({"ok": true, "data": data}))
+}
+
+/// A running agent blocked on a question with choices — the exit-3 report.
+fn asking_agent() -> Option<Value> {
+    let mut data = idle_agent();
+    data["needs_input"] = json!({
+        "since_ms": 800,
+        "prompt": {
+            "question": "Do you want to proceed?",
+            "choices": [
+                {"n": 1, "label": "Yes", "selected": true},
+                {"n": 2, "label": "No"}
+            ]
+        },
+        "screen": ["$ rm -rf build"]
+    });
+    data["status_line"] = json!([]);
+    Some(json!({"ok": true, "data": data}))
+}
+
+fn working_agent() -> Option<Value> {
+    let mut data = idle_agent();
+    data["working"] = json!(true);
+    data["idle_for_ms"] = json!(0);
+    data["status_line"] = json!([]);
+    Some(json!({"ok": true, "data": data}))
+}
+
+fn failed_process() -> Option<Value> {
+    let mut data = idle_agent();
+    data["kind"] = json!("process");
+    data["name"] = json!("TestFlight");
+    data["status"] = json!("exited");
+    data["exit_code"] = json!(7);
     data["status_line"] = json!([]);
     Some(json!({"ok": true, "data": data}))
 }
@@ -197,6 +244,99 @@ fn ask_close_reports_unknown_or_lost_cleanup_replies_and_keeps_the_answer() {
             }
         }
     }
+}
+
+/// `--last` appends the reply `mmux last` prints after a finished wait, and leaves
+/// the needs-input, timeout, and process-failure reports alone.
+#[test]
+fn wait_last_prints_the_reply_only_when_the_agent_finishes() {
+    let done = run_sequence(
+        &["wait", "s1", "--last"],
+        vec![
+            status_response(),
+            last_screen("gate-only"),
+            last_screen("the answer"),
+        ],
+    );
+    assert_eq!(done.status.code(), Some(0), "{done:?}");
+    let out = String::from_utf8_lossy(&done.stdout);
+    let status_at = out.find("s1 Claude #1 — idle 2s").expect(&out);
+    let reply_at = out.find("the answer").expect(&out);
+    assert!(status_at < reply_at, "{out}");
+    assert!(!out.contains("gate-only"), "{out}");
+
+    let plain = run_sequence(
+        &["wait", "s1"],
+        vec![status_response(), last_screen("gate-only")],
+    );
+    assert_eq!(plain.status.code(), Some(0), "{plain:?}");
+    let plain_out = String::from_utf8_lossy(&plain.stdout);
+    assert!(plain_out.contains("s1 Claude #1 — idle 2s"), "{plain_out}");
+    assert!(!plain_out.contains("gate-only"), "{plain_out}");
+    assert!(!plain_out.contains("the answer"), "{plain_out}");
+
+    let json = run_sequence(
+        &["wait", "s1", "--last", "--json"],
+        vec![
+            status_response(),
+            last_screen("gate-only"),
+            last_screen("the answer"),
+        ],
+    );
+    assert_eq!(json.status.code(), Some(0), "{json:?}");
+    let docs = json_docs(&json.stdout);
+    assert_eq!(docs.len(), 2, "{}", String::from_utf8_lossy(&json.stdout));
+    assert_eq!(docs[0]["ok"], true);
+    assert_eq!(docs[0]["data"]["id"], "s1");
+    assert_eq!(docs[1]["ok"], true);
+    assert_eq!(docs[1]["data"]["reply"], "the answer");
+    assert_eq!(docs[1]["data"]["source"], "screen");
+
+    let asking = run_sequence(
+        &["wait", "s1", "--last"],
+        vec![asking_agent(), last_screen("not-the-reply")],
+    );
+    assert_eq!(asking.status.code(), Some(3), "{asking:?}");
+    let ask_out = String::from_utf8_lossy(&asking.stdout);
+    assert!(
+        ask_out.contains("asks: Do you want to proceed?"),
+        "{ask_out}"
+    );
+    assert!(ask_out.contains("choices:"), "{ask_out}");
+    assert!(ask_out.contains("1. Yes"), "{ask_out}");
+    assert!(!ask_out.contains("not-the-reply"), "{ask_out}");
+
+    let asking_json = run_sequence(
+        &["wait", "s1", "--last", "--json"],
+        vec![asking_agent(), last_screen("not-the-reply")],
+    );
+    assert_eq!(asking_json.status.code(), Some(3), "{asking_json:?}");
+    let docs = json_docs(&asking_json.stdout);
+    assert_eq!(
+        docs.len(),
+        1,
+        "{}",
+        String::from_utf8_lossy(&asking_json.stdout)
+    );
+    let error = docs[0]["error"].as_str().unwrap();
+    assert!(error.contains("asks:"), "{error}");
+    assert!(error.contains("choices:"), "{error}");
+    assert!(!error.contains("not-the-reply"), "{error}");
+
+    let timed = run_sequence(
+        &["wait", "s1", "--last", "-t", "0"],
+        vec![working_agent(), last_screen("not-the-reply")],
+    );
+    assert_eq!(timed.status.code(), Some(2), "{timed:?}");
+    let err = String::from_utf8_lossy(&timed.stderr);
+    assert!(err.contains("timed out"), "{err}");
+    assert!(!String::from_utf8_lossy(&timed.stdout).contains("not-the-reply"));
+
+    let failed = run_sequence(&["wait", "TestFlight", "--last"], vec![failed_process()]);
+    assert_eq!(failed.status.code(), Some(4), "{failed:?}");
+    let failed_out = String::from_utf8_lossy(&failed.stdout);
+    assert!(failed_out.contains("exit status 7"), "{failed_out}");
+    assert!(!failed_out.contains("the answer"), "{failed_out}");
 }
 
 #[test]

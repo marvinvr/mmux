@@ -203,8 +203,10 @@ CONTROL (drive a running session from scripts/agents; add --json for JSON):
     mmux new agent|terminal     Start one (-p project, template, --prompt, --cmd)
     mmux start|restart <t> [--wait]   Start/restart, optionally wait (-t, --tail N)
     mmux stop|close <t>         Stop a process / close an agent or terminal
-    mmux wait <t> [--tail N]    Wait for agent work or process exit (0 success, 4 failure)
-    mmux last <t>              An agent's reply (wait: 2 timeout, 3 needs input)
+    mmux wait <t> [--tail N] [--last]
+                                Wait until done; --last prints the reply on success
+                                (0 success, 4 failure; 2 timeout, 3 needs input)
+    mmux last <t>               An agent's reply, from its transcript or screen
     mmux ask "<prompt>"         New agent (or --to <t>), wait, print its reply
     mmux worktree new|rm        Cut a worktree (+ --agent/--prompt) · remove one
     mmux reload                 Reload the config live, like R (after editing mmux.yaml)
@@ -407,9 +409,11 @@ CONTROL — drive a running session from scripts and agents
     Every running mmux serves a private socket (~/.mmux/run/), so any program —
     an agent inside mmux or a script anywhere — can see and drive it. Commands
     find the session for the current directory (project, workspace member, or
-    worktree) or the one they run inside; -C <dir> picks another; --json prints
-    JSON. Sessions are addressed by id (s12), name ("Claude #2"), project/name,
-    or `self`:
+    worktree) or the one they run inside. Outside every running session, the
+    only running mmux is used; with several, pass -C <dir>. -C also selects a
+    directory's own session, and stands in for the current directory when a
+    bare name or `new` picks a project. --json prints JSON. Sessions are
+    addressed by id (s12), name ("Claude #2"), project/name, or `self`:
 
       mmux ls                        # projects + sessions: id, kind, name, state
       mmux status s12                # state, title, last lines of its screen
@@ -426,6 +430,8 @@ CONTROL — drive a running session from scripts and agents
       mmux wait s12                  # block until the agent has finished working
                                      #   (background agents/shells included; exit 3
                                      #   if it needs input instead)
+      mmux wait s12 --last           # on success, also print the reply `mmux last`
+                                     #   would. Exit 3 still prints only the question
       mmux start "TestFlight" --wait --tail 40 -t 1h -C ~/project
                                      # wait for the script's exit and final output
       mmux wait "TestFlight" --tail 40  # a process always waits until it exits

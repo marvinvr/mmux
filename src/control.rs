@@ -702,7 +702,10 @@ fn live(path: &Path) -> bool {
 /// (the manifest sits above it). Last, every live socket is asked for its project
 /// directories and the deepest one containing the directory wins — which covers
 /// worktrees, whose checkouts live under `~/.mmux/worktrees` rather than under the
-/// project that owns them.
+/// project that owns them. When the directory is inside none of them and the caller
+/// did not pass `-C`, exactly one live session is used. Several stay an error that
+/// names them and asks for `-C`: an explicit `-C` that misses still errors, so a
+/// directory you named is never silently swapped for some other session.
 pub fn locate(dir: Option<&Path>) -> Result<PathBuf, String> {
     if dir.is_none() {
         if let Some(sock) = std::env::var_os("MMUX_SOCKET").map(PathBuf::from) {
@@ -723,9 +726,22 @@ pub fn locate(dir: Option<&Path>) -> Result<PathBuf, String> {
             }
         }
     }
+    choose_socket(&start, &live_sessions(), dir.is_some())
+}
+
+/// Pick a socket from the sessions [`live_sessions`] found.
+///
+/// The deepest project directory containing `start` wins. With no containing
+/// project, a lone session is the answer unless `explicit_dir` (`-C`): that flag
+/// named a directory, and using a different session would ignore it.
+fn choose_socket(
+    start: &Path,
+    sessions: &[(PathBuf, Hello)],
+    explicit_dir: bool,
+) -> Result<PathBuf, String> {
     let mut best: Option<(usize, PathBuf)> = None;
     let mut running: Vec<String> = Vec::new();
-    for (sock, hello) in live_sessions() {
+    for (sock, hello) in sessions {
         running.push(hello.root.clone());
         for project in &hello.projects {
             let project = Path::new(project);
@@ -739,6 +755,11 @@ pub fn locate(dir: Option<&Path>) -> Result<PathBuf, String> {
     }
     if let Some((_, sock)) = best {
         return Ok(sock);
+    }
+    // Outside every workspace. One running mmux is unambiguous; `-C` still has
+    // to name that directory's own session.
+    if !explicit_dir && sessions.len() == 1 {
+        return Ok(sessions[0].0.clone());
     }
     let mut msg = format!("no running mmux found for {}", start.display());
     if running.is_empty() {
@@ -889,5 +910,82 @@ mod tests {
             sock.file_name().unwrap().to_string_lossy(),
             format!("{name}.sock")
         );
+    }
+
+    fn session(root: &str, projects: &[&str], sock: &str) -> (PathBuf, Hello) {
+        (
+            PathBuf::from(sock),
+            Hello {
+                version: "test".into(),
+                pid: 1,
+                root: root.into(),
+                projects: projects.iter().map(|p| (*p).to_string()).collect(),
+            },
+        )
+    }
+
+    #[test]
+    fn one_running_session_outside_its_tree_is_used() {
+        let sessions = vec![session("/work/app", &["/work/app"], "/tmp/a.sock")];
+        let sock = choose_socket(Path::new("/tmp/elsewhere"), &sessions, false).unwrap();
+        assert_eq!(sock, PathBuf::from("/tmp/a.sock"));
+        // The same directory still matches when it is the project itself.
+        let sock = choose_socket(Path::new("/work/app"), &sessions, false).unwrap();
+        assert_eq!(sock, PathBuf::from("/tmp/a.sock"));
+    }
+
+    #[test]
+    fn several_running_sessions_outside_their_trees_still_ask_for_c() {
+        let sessions = vec![
+            session("/work/other", &["/work/other"], "/tmp/b.sock"),
+            session("/work/app", &["/work/app"], "/tmp/a.sock"),
+        ];
+        let err = choose_socket(Path::new("/tmp/elsewhere"), &sessions, false).unwrap_err();
+        assert!(
+            err.contains("no running mmux found for /tmp/elsewhere"),
+            "{err}"
+        );
+        assert!(
+            err.contains("running: /work/app, /work/other — pass -C <dir>"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn an_explicit_dir_does_not_fall_back_to_the_only_session() {
+        let sessions = vec![session("/work/app", &["/work/app"], "/tmp/a.sock")];
+        let err = choose_socket(Path::new("/tmp/elsewhere"), &sessions, true).unwrap_err();
+        assert!(
+            err.contains("no running mmux found for /tmp/elsewhere"),
+            "{err}"
+        );
+        assert!(err.contains("running: /work/app — pass -C <dir>"), "{err}");
+        // `-C` at the session's own directory still selects it.
+        let sock = choose_socket(Path::new("/work/app/src"), &sessions, true).unwrap();
+        assert_eq!(sock, PathBuf::from("/tmp/a.sock"));
+    }
+
+    #[test]
+    fn the_deepest_containing_project_wins_over_the_single_session_fallback() {
+        let sessions = vec![
+            session("/work", &["/work"], "/tmp/wide.sock"),
+            session("/work/app", &["/work/app"], "/tmp/deep.sock"),
+        ];
+        let start = Path::new("/work/app/src");
+        assert_eq!(
+            choose_socket(start, &sessions, false).unwrap(),
+            PathBuf::from("/tmp/deep.sock")
+        );
+        assert_eq!(
+            choose_socket(start, &sessions, true).unwrap(),
+            PathBuf::from("/tmp/deep.sock")
+        );
+    }
+
+    #[test]
+    fn no_running_session_says_so() {
+        let err = choose_socket(Path::new("/tmp/elsewhere"), &[], false).unwrap_err();
+        assert!(err.contains("none is running"), "{err}");
+        assert!(!err.contains("pass -C"), "{err}");
     }
 }

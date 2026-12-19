@@ -55,6 +55,7 @@ a self-contained setup guide.
 ## Key facts
 
 - One mmux per directory, kept alive inside a tmux session; it survives terminal close and SSH drops.
+- Control commands (`mmux ls`, `wait`, `send`, …) use the mmux for the current directory, or the pane you run in. Outside every running session, exactly one running mmux is used; with several, pass `-C <dir>`. `mmux wait --last` prints the agent's reply after a successful wait, and still exits 3 with the question when the agent needs input.
 - Agents, terminals and processes share one unified session model — each is spawned, stopped and restarted from the sidebar.
 - The git panel is native (Changes / Branches / Commits boxes), not an embedded external tool. A changed file's diff previews in the main pane; selecting a commit shows its full diff there too; changed images preview as the picture itself (sixels on capable terminals, half-block glyphs elsewhere).
 - A directory-level workspace manifest groups up to 10 projects into one sidebar; the git panel follows the active project.

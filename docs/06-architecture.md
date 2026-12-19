@@ -556,7 +556,9 @@ process itself.
   `MMUX_PROJECT` and `MMUX_DEPTH` (recipe env still wins, and never carries them — a reload compares
   recipes). The client (`ctl.rs`) finds its session by `-C`, else `$MMUX_SOCKET`, else by hashing the
   cwd and each ancestor (a project or its workspace), else by asking every live socket for its
-  project dirs and taking the deepest match (worktrees live under `~/.mmux/worktrees`). It sends
+  project dirs and taking the deepest match (worktrees live under `~/.mmux/worktrees`). When the
+  directory is inside none of them and `-C` was not passed, exactly one live session is used;
+  several stay an error that names them. An explicit `-C` that misses still errors. The client sends
   `MMUX_SESSION` only to its *own* socket, where the id means something.
 - **Agents are told.** A detected agent's launch appends `agent::mmux_note` — the fixed `MMUX_NOTE`,
   plus, in a worktree, its branch, base and how to merge it back — to its system prompt

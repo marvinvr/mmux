@@ -575,6 +575,7 @@ mmux answer s14 2                  # pick option 2 of the question/permission pr
 mmux restart "Dev server"          # start / stop / restart work on any session
 mmux close s14 --force             # close an agent even while it's working
 mmux wait s14                      # block until the agent has finished working (exit 3: it asks)
+mmux wait s14 --last               # that wait, then the reply on success (exit 3 stays the question)
 mmux last s14                      # its last reply, from its own transcript
 mmux ask "why is the build red?"   # `claude -p`, but visible: new agent → wait → reply
 mmux worktree new fix-auth --prompt "fix the login bug"   # a worktree + an agent working in it
@@ -599,7 +600,7 @@ mmux reload                        # what `R` does: apply an edited mmux.yaml li
 | `mmux stop <t> [--force]` | Stops a process in place (running its `stop:` teardown, like `x`); on an agent or terminal it is `close` — refused while busy unless `--force`. |
 | `mmux close <t> [--force]` | Closes an agent or terminal. Refused while an agent is working or a terminal is running, unless `--force` — except `mmux close self`, which closes the caller's own pane without it. |
 | `mmux last <t>` | The agent's last reply. Claude, Codex, Pi and Grok answers come from the agent's own transcript (just the words, no TUI chrome); anything else falls back to the last ~40 lines of its screen. `--json` says which (`"source": "transcript"` or `"screen"`). |
-| `mmux wait <t> [--idle\|--exit] [-t 10m] [--settle 1.5s] [--tail N] [--no-background]` | Blocks until the agent is done (`--idle`, the default): not working, nothing queued for it, quiet for the settle time — and it either worked since the last input it was sent, or ignored that input for 20 s (only `send`, a first prompt, or `keys` with `Enter`/`C-m`/`C-j` count as input). For a Claude agent its transcript must also show the turn on that input has come to rest, and for a Claude or Grok agent no background work (see *Background work* below) may be running (nor have finished within the settle time — it wakes the agent); `--no-background` stops at the idle prompt instead. `--exit` waits for the session to end instead. Processes always wait for exit and final output, and print the child's exit status. mmux returns `0` for success or `4` for failure. Exits `2` on timeout, and `3` when an agent [needs input](#answering-an-agent) for at least 0.5 s, printing what it asks. `--tail N` adds the final N output lines (`0` = all). |
+| `mmux wait <t> [--idle\|--exit] [-t 10m] [--settle 1.5s] [--tail N] [--no-background] [--last]` | Blocks until the agent is done (`--idle`, the default): not working, nothing queued for it, quiet for the settle time — and it either worked since the last input it was sent, or ignored that input for 20 s (only `send`, a first prompt, or `keys` with `Enter`/`C-m`/`C-j` count as input). For a Claude agent its transcript must also show the turn on that input has come to rest, and for a Claude or Grok agent no background work (see *Background work* below) may be running (nor have finished within the settle time — it wakes the agent); `--no-background` stops at the idle prompt instead. `--exit` waits for the session to end instead. Processes always wait for exit and final output, and print the child's exit status. mmux returns `0` for success or `4` for failure. Exits `2` on timeout, and `3` when an agent [needs input](#answering-an-agent) for at least 0.5 s, printing what it asks. `--tail N` adds the final N output lines (`0` = all). `--last` prints, after a successful wait, the same reply [`mmux last`](#controlling-mmux-from-scripts--agents) prints (with `--json`, a second JSON object). Exit 3, 2 and 4 print the same report as without the flag. |
 | `mmux ask [--agent <template>] [-p project] [--to <t>] [-t 10m] [--close] <prompt…>` | [Ask an agent](#asking-an-agent) and print its answer. |
 | `mmux worktree new [branch] [-p project] [--agent <template>] [--prompt "…"]` | Cuts a [worktree](#worktrees) off the project's repository, like `w` (an existing branch is checked out; a new one branches from what the main checkout has out; no name = a generated one), without moving your view. Env files are copied and `worktrees.setup` runs as usual. With `--agent` or `--prompt` it also starts an agent in it (prints its id). Address the worktree afterwards by its branch: `-p <branch>`, `<branch>/<name>`. |
 | `mmux worktree rm <branch> [--force]` | Removes a worktree, like `X`: its sessions close, the checkout goes, and the branch is deleted only if it's merged (unmerged commits stay on the kept branch). Refused while it has uncommitted changes, an agent at work, or is the project in view — unless `--force`, which discards uncommitted changes. Run from inside the worktree being removed, the first try removes nothing: it explains that this closes the caller's own pane (and every other session there) and how to go through with it. |
@@ -693,7 +694,7 @@ mmux answer s14 1            # option 1
 mmux answer s14 no           # the first option starting with "No"
 mmux answer s14 "don't ask"  # the one option whose label contains that text
 mmux answer s14 "use the v2 API"   # nothing to pick from: typed as a reply
-mmux wait s14 && mmux last s14
+mmux wait s14 --last               # finished: the reply. Exit 3 still prints asks:/choices: if it asks again
 ```
 
 A choice is picked the way a person would: the menu's cursor moves to it with arrow keys and Enter
@@ -729,8 +730,11 @@ notification), the report says so; read the screen it shows, and if nothing is a
 
 **Which mmux.** A command talks to the session for the current directory — the project itself, a
 workspace it belongs to, or the project a worktree was cut from. Inside an mmux pane it talks to
-that mmux. `-C <dir>` picks another, and then also stands in for the current directory when a bare
-name or `new` picks a project. With none running it says so.
+that mmux. When the directory is outside every running session and exactly one mmux is running,
+the command uses that one. When several are running, the error names them and asks for `-C <dir>`.
+`-C <dir>` selects that directory's session, and also stands in for the current directory when a bare
+name or `new` picks a project. A `-C` directory with no session of its own still errors. With none
+running it says so.
 
 **Which session (`<t>`).** An id (`s12`, stable for the life of the session), a name (`"Claude #2"`
 — case and spaces don't matter, so `claude#2` works, as does a unique prefix), `project/name` when

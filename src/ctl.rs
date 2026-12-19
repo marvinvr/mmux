@@ -7,7 +7,8 @@
 //! Three verbs do more than one round trip, all on this side of the socket so the UI
 //! thread never blocks or does file IO for them: `last` reads the agent's transcript
 //! itself (the server only says where it is), `wait` polls `status`, and `ask` chains
-//! `new`/`send` → `wait` → `last`.
+//! `new`/`send` → `wait` → `last`. `wait --last` appends that same reply after a
+//! successful wait.
 
 use crate::agent::Turn;
 use crate::control::{
@@ -108,6 +109,9 @@ struct Args {
     dismiss: bool,
     /// `answer --text`: type the answer as a reply, whatever is on screen.
     text: bool,
+    /// `wait --last` (and `start`/`restart --wait --last`): after a successful wait,
+    /// print the same reply `mmux last` would.
+    last: bool,
     /// `worktree rm --confirm`: go through with removing the caller's own worktree.
     /// Deliberately left out of every help text, so an agent only learns it from the
     /// warning a first, unconfirmed attempt prints.
@@ -140,6 +144,7 @@ fn parse(args: &[String]) -> Result<Args> {
             "--confirm" if flags => out.confirm = true,
             "--dismiss" if flags => out.dismiss = true,
             "--text" if flags => out.text = true,
+            "--last" if flags => out.last = true,
             "-p" | "--project" if flags => out.project = Some(value(a)?),
             "--cmd" if flags => out.command = Some(value(a)?),
             "--prompt" if flags => out.prompt = Some(value(a)?),
@@ -194,14 +199,8 @@ pub fn run(args: &[String]) -> Result<()> {
         print_help();
         return Ok(());
     }
-    if a.wait && !matches!(a.verb.as_str(), "start" | "restart") {
-        fail(&a, "`--wait` is for `start` or `restart`");
-    }
-    if a.no_background && !matches!(a.verb.as_str(), "wait" | "ask") {
-        fail(&a, "`--no-background` is for `wait` or `ask`");
-    }
-    if a.tail.is_some() && a.verb != "wait" && !a.wait {
-        fail(&a, "`--tail` requires `wait` or `start`/`restart --wait`");
+    if let Some(msg) = rejected_flag(&a) {
+        fail(&a, msg);
     }
     // The multi-step verbs check their own arguments; everything else is one request.
     let cmd = match a.verb.as_str() {
@@ -252,6 +251,21 @@ pub fn run(args: &[String]) -> Result<()> {
         return Ok(());
     }
     print_human(&a, resp)
+}
+
+/// A flag that doesn't belong on this verb, with the message `run` exits on.
+fn rejected_flag(a: &Args) -> Option<&'static str> {
+    if a.wait && !matches!(a.verb.as_str(), "start" | "restart") {
+        Some("`--wait` is for `start` or `restart`")
+    } else if a.no_background && !matches!(a.verb.as_str(), "wait" | "ask") {
+        Some("`--no-background` is for `wait` or `ask`")
+    } else if a.tail.is_some() && a.verb != "wait" && !a.wait {
+        Some("`--tail` requires `wait` or `start`/`restart --wait`")
+    } else if a.last && a.verb != "wait" && !a.wait {
+        Some("`--last` requires `wait` or `start`/`restart --wait`")
+    } else {
+        None
+    }
 }
 
 /// Turn the parsed command line into the request's verb.
@@ -678,9 +692,14 @@ fn run_last(a: &Args, ctx: &Ctx) -> Result<()> {
         Ok(r) => r,
         Err(e) => fail(a, e),
     };
+    print_reply(a, &r)
+}
+
+/// What `mmux last` prints: the reply alone, or with `--json` the reply object.
+fn print_reply(a: &Args, reply: &Reply) -> Result<()> {
     match a.json {
-        true => print_json(&Response::ok(serde_json::to_value(&r)?)),
-        false => println!("{}", r.reply),
+        true => print_json(&Response::ok(serde_json::to_value(reply)?)),
+        false => println!("{}", reply.reply),
     }
     Ok(())
 }
@@ -720,6 +739,9 @@ fn run_wait_target(a: &Args, ctx: &Ctx, target: &str) -> Result<()> {
         .filter(|s| s.session.kind == "process")
         .map(|s| process_result(&s.session))
         .unwrap_or(0);
+    // The id we waited on, kept past the print below. `--last` reads that session;
+    // a name can be reused before the follow-up call.
+    let finished = state.as_ref().map(|s| s.session.id.clone());
     let output = match (a.tail, state.as_ref()) {
         (Some(lines), Some(s)) => {
             let data = ctx
@@ -763,6 +785,16 @@ fn run_wait_target(a: &Args, ctx: &Ctx, target: &str) -> Result<()> {
     }
     if code != 0 {
         std::process::exit(code);
+    }
+    // Success only. Timeout, needs-input and a failed process have already left,
+    // with the same output and exit code as a wait without this flag. A session
+    // that ended and is gone has no reply to add; the line above already said so.
+    if let Some(id) = finished.filter(|_| a.last) {
+        let reply = match ctx.last(&id) {
+            Ok(r) => r,
+            Err(e) => fail(a, e),
+        };
+        print_reply(a, &reply)?;
     }
     Ok(())
 }
@@ -857,11 +889,7 @@ fn run_ask(a: &Args, ctx: &Ctx) -> Result<()> {
             eprintln!("mmux: couldn't close {id}: {e}");
         }
     }
-    match a.json {
-        true => print_json(&Response::ok(serde_json::to_value(&reply)?)),
-        false => println!("{}", reply.reply),
-    }
-    Ok(())
+    print_reply(a, &reply)
 }
 
 /// End a `wait`/`ask` on an agent that is asking for input: report what it asks, how
@@ -1165,7 +1193,10 @@ pub fn print_help() {
 
 Every command finds the mmux session for the current directory (a project, a
 workspace member, or a worktree), or the one it runs inside ($MMUX_SOCKET).
--C <dir> picks another. --json prints the raw response instead of text.
+Outside every running session, the only running mmux is used; with several,
+the error names them. -C <dir> picks a directory's own session, and stands in
+for the current directory when a bare name or `new` picks a project. --json
+prints the raw response instead of text.
 
     mmux ls                         Projects and sessions (id, kind, name, state, title;
                                     one an agent started is indented under it). Under
@@ -1197,7 +1228,8 @@ workspace member, or a worktree), or the one it runs inside ($MMUX_SOCKET).
     mmux start <t> [--wait]         Start a session that isn't running (processes too)
     mmux restart <t> [--wait]       (Re)start a session whether or not it's running;
                                     --wait then waits on the returned session id
-                                    (also accepts -t, --settle, --exit, --tail N).
+                                    (also accepts -t, --settle, --exit, --tail N,
+                                    --last).
     mmux stop <t> [--force]         Stop a process in place (runs its stop: command);
                                     on an agent/terminal, the same as close
     mmux close <t> [--force]        Close an agent/terminal (refused while busy
@@ -1205,7 +1237,7 @@ workspace member, or a worktree), or the one it runs inside ($MMUX_SOCKET).
                                     closes your own pane, no --force needed
     mmux last <t>                   An agent's last reply (Claude/Codex/Pi/Grok: from
                                     its transcript; others: the end of its screen)
-    mmux wait <t> [--idle|--exit] [-t 10m] [--settle 1.5s] [--tail N] [--no-background]
+    mmux wait <t> [--idle|--exit] [-t 10m] [--settle 1.5s] [--tail N] [--no-background] [--last]
                                     Block until the agent has finished working on
                                     what it was sent (--idle, the default), or
                                     with --exit until it ends. Exit 2 on timeout.
@@ -1223,6 +1255,11 @@ workspace member, or a worktree), or the one it runs inside ($MMUX_SOCKET).
                                     success or 4 on failure (timeout stays 2).
                                     --tail N adds the last N output lines (0 = all;
                                     --json: data.output, data.exit_code).
+                                    --last, after a successful wait, prints the
+                                    same reply `mmux last` would (with --json,
+                                    a second JSON object). Exit 3 (needs input:
+                                    the asks:/choices: report), exit 2 (timeout)
+                                    and exit 4 (process failure) are unchanged.
     mmux ask [--agent <template>] [-p project] [--to <t>] [-t 10m] [--close] <prompt…>
                                     Start an agent (or use --to), give it the
                                     prompt, wait, print its reply. The agent stays
@@ -1389,6 +1426,8 @@ mod tests {
         assert!(a.close);
         assert_eq!(a.pos, vec!["hi", "there"]);
         assert!(parse(&args(&["wait", "s1", "--exit"])).unwrap().exit);
+        assert!(parse(&args(&["wait", "s1", "--last"])).unwrap().last);
+        assert!(!parse(&args(&["wait", "s1"])).unwrap().last);
         for verb in ["start", "restart"] {
             let a = parse(&args(&[
                 verb,
@@ -1405,6 +1444,30 @@ mod tests {
             assert_eq!(a.timeout, Some(Duration::from_secs(3600)));
         }
         assert!(parse(&args(&["wait", "s1", "--tail", "bad"])).is_err());
+    }
+
+    #[test]
+    fn last_flag_is_only_for_a_wait() {
+        let wait = parse(&args(&["wait", "s1", "--last"])).unwrap();
+        assert!(rejected_flag(&wait).is_none());
+        let chained = parse(&args(&[
+            "start", "Build", "--wait", "--last", "--tail", "20",
+        ]))
+        .unwrap();
+        assert!(chained.wait);
+        assert!(chained.last);
+        assert_eq!(chained.tail, Some(20));
+        assert!(rejected_flag(&chained).is_none());
+        assert!(
+            rejected_flag(&parse(&args(&["restart", "Build", "--wait", "--last"])).unwrap())
+                .is_none()
+        );
+        assert_eq!(
+            rejected_flag(&parse(&args(&["ls", "--last"])).unwrap()),
+            Some("`--last` requires `wait` or `start`/`restart --wait`")
+        );
+        assert!(rejected_flag(&parse(&args(&["restart", "Build", "--last"])).unwrap()).is_some());
+        assert!(rejected_flag(&parse(&args(&["ask", "--last", "hi"])).unwrap()).is_some());
     }
 
     #[test]
