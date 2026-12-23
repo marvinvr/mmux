@@ -23,7 +23,7 @@ jobs:
     name: lint (shell)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: shellcheck + syntax
         run: |
           sudo apt-get update && sudo apt-get install -y shellcheck
@@ -40,7 +40,7 @@ jobs:
     name: test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked
 
@@ -53,7 +53,7 @@ jobs:
     runs-on: ubuntu-latest
     continue-on-error: true # TTY tests are flake-prone; a signal, not a gate (yet)
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@stable
       - run: sudo apt-get update && sudo apt-get install -y tmux
       - run: cargo build --locked
@@ -76,9 +76,9 @@ jobs:
       # trailing \r ("set: Illegal option -"). Keep line endings exactly as committed (LF).
       - name: Keep LF line endings on checkout
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Set up WSL (Ubuntu)
-        uses: Vampire/setup-wsl@v7
+        uses: Vampire/setup-wsl@4c48163d9f981914dd8caa0fc335fe19cca5bff4 # v7.2.0
         with:
           distribution: Ubuntu-24.04
       - name: build + boot-test inside WSL
