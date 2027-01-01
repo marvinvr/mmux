@@ -20,12 +20,13 @@
 use super::commit::ScheduleAction;
 use super::keymap::{encode_key, parse_key_name, KeyModes};
 use super::nav::Nav;
-use super::session::{Kind, Session, Status};
+use super::session::{Asking, Kind, Session, Status};
 use super::{App, Focus};
 use crate::control::{
     Cmd, CommitDone, CommitThen, Done, Hello, LastInfo, Listing, NeedsInput, NewKind, ProjectInfo,
     ReadOut, ReloadDone, Request, Response, SessionInfo, StatusInfo, WorktreeDone,
 };
+use crate::link::Act;
 use crate::prompt::Plan;
 use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 use serde_json::Value;
@@ -202,8 +203,9 @@ impl App {
     }
 
     fn handle_control(&mut self, req: &Request) -> Reply {
+        // An agent's own hooks reporting home are not the agent driving mmux.
         if req.caller.is_some()
-            && !matches!(req.cmd, Cmd::Hello)
+            && !matches!(req.cmd, Cmd::Hello | Cmd::Hook { .. })
             && !self.root_cfg().control_from_panes()
         {
             return Err(
@@ -248,8 +250,24 @@ impl App {
                         .as_ref()
                         .and_then(|p| p.text_tail(LAST_SCREEN_LINES))
                         .unwrap_or_default(),
+                    reply: s.link.as_ref().and_then(|l| l.reply()).map(str::to_string),
                 })
             }
+            Cmd::Steer { target, text } => {
+                let i = self.resolve_target(req, target)?;
+                self.control_steer(i, text)
+            }
+            Cmd::Interrupt { target } => {
+                let i = self.resolve_target(req, target)?;
+                self.control_interrupt(i)
+            }
+            // From a pane that isn't (or is no longer) linked: nothing to say, and
+            // the hook leaves quietly.
+            Cmd::Hook { event } => Ok(self
+                .caller_index(req)
+                .and_then(|i| self.sessions[i].link.as_mut())
+                .map(|link| link.hook(event))
+                .unwrap_or(Value::Null)),
             Cmd::Read { target, lines } => {
                 let i = self.resolve_target(req, target)?;
                 let s = &self.sessions[i];
@@ -456,9 +474,15 @@ impl App {
             attention: s.attention(),
             needs_input: s.asking().map(|a| NeedsInput {
                 since_ms: ms(a.since),
+                // A question from the link is complete as it is; the dialog on screen
+                // may number its own options differently, so it isn't shown beside it.
+                screen: match a.detail.is_some() || s.link_asking().is_some() {
+                    true => Vec::new(),
+                    false => screen_tail(s, ASKING_LINES),
+                },
                 prompt: a.prompt,
                 notification: a.notification,
-                screen: screen_tail(s, ASKING_LINES),
+                detail: a.detail,
             }),
             title: s.title(),
             error: s.error.clone(),
@@ -484,6 +508,7 @@ impl App {
                 .map(Session::handle),
             description: self.template_description(i),
             nest: 0,
+            link: s.link.as_ref().map(|l| l.info()),
         }
     }
 
@@ -508,8 +533,112 @@ impl App {
                 self.sessions[i].name
             ));
         }
+        // A prompt goes through the agent's link, which answers for its delivery.
+        // Text without its Enter isn't a prompt yet: that is just typing.
+        if enter && self.sessions[i].link.is_some() {
+            let act = self.sessions[i].link.as_mut().map(|l| l.send(text));
+            self.act(i, act.transpose()?);
+            return self.control_done(i, "sent a prompt to");
+        }
         self.type_input(i, text, enter);
         self.control_done(i, "sent input to")
+    }
+
+    /// Carry out what a link asked for after taking a request: type it, press the
+    /// key, or nothing — the protocol did it. Either way the agent has new input.
+    fn act(&mut self, i: usize, act: Option<Act>) {
+        match act {
+            Some(Act::Type(text)) => self.type_input(i, &text, true),
+            Some(Act::Key(name)) => {
+                if let Some(pane) = self.sessions[i].pane.as_ref() {
+                    let modes = KeyModes::of(pane);
+                    let bytes = parse_key_name(name).map(|k| encode_key(&k, modes));
+                    self.queue_input(
+                        self.sessions[i].id,
+                        Duration::ZERO,
+                        bytes.unwrap_or_default(),
+                    );
+                    self.flush_deferred_input();
+                }
+            }
+            Some(Act::Done) => self.sessions[i].last_input_at = Some(Instant::now()),
+            None => {}
+        }
+    }
+
+    fn running_agent(&self, i: usize) -> Result<(), String> {
+        let s = &self.sessions[i];
+        if s.kind != Kind::Agent {
+            return Err(format!("“{}” is not an agent", s.name));
+        }
+        match s.pane.as_ref().is_some_and(|p| p.is_running()) {
+            true => Ok(()),
+            false => Err(format!("“{}” is not running", s.name)),
+        }
+    }
+
+    /// `steer`: add to the turn an agent is running. Through its link where it has
+    /// one; typed in otherwise, which is what steering a TUI by hand is.
+    fn control_steer(&mut self, i: usize, text: &str) -> Reply {
+        self.running_agent(i)?;
+        match self.sessions[i].link.as_mut().map(|l| l.steer(text)) {
+            Some(act) => self.act(i, Some(act?)),
+            None if self.sessions[i].busy() => self.type_input(i, text, true),
+            None => return Err("no turn is running — use `mmux send`".into()),
+        }
+        self.control_done(i, "steered")
+    }
+
+    /// `interrupt`: stop the running turn — through the link, or with the key the
+    /// tool's TUI takes for it.
+    fn control_interrupt(&mut self, i: usize) -> Reply {
+        self.running_agent(i)?;
+        let act = match self.sessions[i].link.as_mut().map(|l| l.interrupt()) {
+            Some(act) => act?,
+            None if self.sessions[i].busy() => Act::Key("Escape"),
+            None => return Err("no turn is running".into()),
+        };
+        // Stopping a turn is not input for the agent to work on.
+        let before = self.sessions[i].last_input_at;
+        self.act(i, Some(act));
+        self.sessions[i].last_input_at = before;
+        self.control_done(i, "interrupted")
+    }
+
+    /// `answer`, for a question that came over the agent's link: the same answers
+    /// as for a menu on screen, mapped onto the question's real options.
+    fn answer_link(&mut self, i: usize, asking: Asking, answer: &str, text: bool) -> Reply {
+        let prompt = asking.prompt.as_ref();
+        let plan = match text {
+            true => Ok(Plan::Type(answer.to_string())),
+            false => crate::prompt::plan(prompt, answer),
+        };
+        let plan = plan.map_err(|e| match prompt {
+            Some(p) if !p.choices.is_empty() => {
+                format!("{e} — choices: {}", crate::prompt::list(&p.choices))
+            }
+            _ => e,
+        })?;
+        let (pick, words, verb) = match plan {
+            Plan::Select { choice, .. } | Plan::Press(choice) => (
+                Some(choice.n as usize - 1),
+                String::new(),
+                format!("picked “{}. {}” for", choice.n, choice.label),
+            ),
+            Plan::Type(t) | Plan::WriteIn { text: t, .. } => {
+                let verb = format!("answered “{t}” to");
+                (None, t, verb)
+            }
+            Plan::Continue => return Err("nothing on its screen to continue".into()),
+        };
+        let act = self.sessions[i]
+            .link
+            .as_mut()
+            .map(|l| l.answer(pick, &words));
+        self.act(i, Some(act.ok_or("its connection is gone")??));
+        self.sessions[i].last_input_at = Some(Instant::now());
+        self.sessions[i].link_answered_at = Some(Instant::now());
+        self.control_done(i, &verb)
     }
 
     /// Paste `text` into session `i` the way a real terminal would, then press Enter
@@ -565,6 +694,9 @@ impl App {
         let answer = answer.map(str::trim).filter(|a| !a.is_empty()).ok_or(
             "`mmux answer` needs an answer: a choice number, yes/no, an option's text, or --dismiss",
         )?;
+        if let Some(asking) = self.sessions[i].link_asking() {
+            return self.answer_link(i, asking, answer, text);
+        }
         let plan = match text {
             // A keyed menu would take typed letters for keys: write in through its row.
             true => Ok(match prompt.as_ref().and_then(|p| p.write_in.clone()) {

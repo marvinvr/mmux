@@ -78,6 +78,7 @@ impl App {
         if let Some(tool) = crate::agent::Tool::detect(&s.recipe.cmd) {
             s.agent = Some(crate::agent::Resume::new(tool));
             s.mmux_note = self.mmux_note(pi);
+            s.direct = self.root_cfg().control_direct();
         }
         s
     }
@@ -923,8 +924,10 @@ impl App {
             .collect();
         // Every agent row, not just the resumable ones: a pending recipe may name a
         // harness this one isn't yet, and the note must be there when it switches.
+        let direct = self.root_cfg().control_direct();
         for s in self.sessions.iter_mut().filter(|s| s.kind == Kind::Agent) {
             s.mmux_note = notes[s.project].clone();
+            s.direct = direct;
         }
 
         // A project brought in by this reload gets the same startup semantics it

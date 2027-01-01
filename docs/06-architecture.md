@@ -522,7 +522,7 @@ removes it from the snapshot, so it's easy to get a clean slate.
 ## The Control Socket
 
 Scripts and agents drive a running session through `mmux ls`/`status`/`read`/`last`/`send`/`keys`/
-`new`/`start`/`stop`/`restart`/`close`/`wait`/`ask`/`worktree new|rm`/`commit [cancel]`/`reload`
+`steer`/`interrupt`/`new`/`start`/`stop`/`restart`/`close`/`wait`/`ask`/`worktree new|rm`/`commit [cancel]`/`reload`
 ([usage](03-usage.md#controlling-mmux-from-scripts--agents)). The
 panes are PTYs the inner process owns — tmux sees only the rendered TUI — so neither
 `tmux capture-pane` nor `send-keys` can reach an individual agent. The channel goes into the inner
@@ -584,6 +584,11 @@ process itself.
 - **Input is paced, not slept.** `send` pastes (bracketed when the program enabled it) and queues
   the Enter ~150 ms later; `keys` spaces named keys 30 ms apart so `Escape` + `i` isn't read as
   `Alt+i`. The `deferred` queue keeps per-session order and is flushed each tick.
+- **Linked agents answer from their link.** For an agent with a
+  [direct connection](#direct-connections-to-agents), `send`/`steer`/`interrupt`/`answer` go
+  through it, `working`/`needs_input`/`background` report its state, `SessionInfo.link` carries
+  its phase, turn and last delivery, and the client's `wait` (`ctl::link_idle`) ends on the turn's
+  end instead of the heuristics below — which remain for every other agent.
 - **Status is what the sidebar shows.** `working` is `Session::busy()` — the spinner's predicate —
   and `status` adds the program's title plus the last few non-empty screen lines, where agents draw
   their own status line. `read` pages through vt100's scrollback (`Pane::text_tail`).
@@ -666,6 +671,77 @@ process itself.
   and names the flag that goes through with it, so an agent can't end itself without reading that.
   `close self` skips the busy guard, since the caller is always busy running it. The socket
   is owner-only, which is the real boundary.
+
+## Direct Connections to Agents
+
+The control socket above is how callers reach mmux; this is how mmux reaches the agent. For Codex,
+Claude Code and Grok the screen is no longer where "working", "asking", "done" and the reply come
+from: each such agent has a `Session.link: Option<Link>` (`src/link/`), a structured connection
+opened with the pane and dropped with it. The pane is unchanged — the tool's real TUI, typed into
+freely — and every tool without an adapter has `link: None` and is read off the screen as before.
+
+- **One interface, an adapter per tool.** `link::Adapter` is the whole surface: `send`, `steer`,
+  `interrupt`, `answer`, `poll` (events since the last tick), and `hook` (a call from the tool's
+  own hook). Adapters turn what their tool says into a handful of `Event`s — `Ready`, `Broken`,
+  `Started`, `Ended { reply, failure }`, `Background`, `Asked(Question)`, `Settled`, `Delivered` —
+  and `Link::pump` folds those into state each tick. A request comes back as an `Act`: `Done` (the
+  protocol did it), or `Type(text)` / `Key(name)` when the tool only takes it through its TUI,
+  which the control code then does with the same paced input `send`/`keys` always used. So the
+  session model stays unified: nothing about a `Session` is per tool but the adapter inside its link.
+- **Codex: a second client on a private app-server** (`link/codex.rs`). `link::open` spawns
+  `codex app-server --listen unix://~/.mmux/run/<session>.<handle>.cx` (the run dir is 0700; Codex
+  makes the socket 0600) with the pane's cwd and environment, and the pane runs a small `sh`
+  wrapper that waits for the socket and `exec`s `codex --remote unix://…`. A reader thread speaks
+  the JSON-RPC over a hand-rolled WebSocket client (`link/ws.rs`, std only — no async runtime for
+  one socket per agent) and forwards frames over a channel; `poll` drains it. mmux initializes
+  1.2 s *after* the TUI, because the first client names the "originator" stamped on the thread.
+  It finds the TUI's thread (`thread/started` with `threadSource: "user"`, or `thread/loaded/list`
+  for a resume), subscribes with `thread/resume`, and from then on `turn/started`/`turn/completed`
+  are the turn, `turn/start`/`turn/steer`/`turn/interrupt` the verbs, and the approval requests
+  (`item/commandExecution/requestApproval`, `item/fileChange/requestApproval`) the questions, with
+  `availableDecisions` as their options. The server is a child of mmux, not of the pane: dropping
+  the link SIGTERMs it and removes its socket, pidfile and log, which is why every pane exit, stop,
+  restart and quit — and the `exec` of a self-update — drops links first, and why a fresh mmux
+  holding the control socket reaps pidfiles a crash left behind (`codex::reap_stale`). One thread
+  lives in one server: a relaunch must close the old link before opening the new.
+- **Claude Code and Grok: hooks that call home** (`link/hooks.rs`). Neither takes a real user
+  prompt from outside, so prompts are still typed; their hooks report the rest by running
+  `mmux hook <tool>`, which posts the event to the control socket (`Cmd::Hook`, exempt from
+  `from-panes`: it is the agent's hooks reporting, not the agent driving) and is routed to the
+  caller's link. Claude gets them per launch via `--settings ~/.mmux/run/claude-hooks.json` (merged
+  with the user's own hooks, which still run). Grok has no per-launch way that leaves its agent
+  slot alone, so mmux keeps `$GROK_HOME/hooks/mmux.json`; its command is
+  `[ -x "$MMUX_HOOK" ] || exit 0; …`, and only a linked Grok pane has `MMUX_HOOK`. `mmux hook`
+  always exits 0 and prints nothing but a decision: a failing hook would print into the TUI.
+  Events are pinned to the first process id seen (`CLAUDE_PID`, Grok's hook `$PPID`), since a copy
+  of the tool started inside the pane inherits its environment.
+- **Permission hooks wait; mmux decides nothing.** Claude's `PermissionRequest` hook may block
+  while the dialog stays on screen. `Hooks::hook` answers it `{"wait": id}` and the `mmux hook`
+  process polls every 250 ms; it prints a decision only once `mmux answer` chose one, and is sent
+  away silently as soon as the question is settled another way (`PostToolUse` for the same tool
+  input, `Interrupt`, the turn's end). A hook that stops polling is gone, and its question falls
+  back to the dialog on screen. The tick never blocks on any of this.
+- **Where hooks are silent, the tool is asked.** Claude fires nothing for a queued prompt that
+  starts after a text-only turn, a background task stopped from `/tasks`, or a prompt another hook
+  blocked. So a `Stop` with a prompt queued behind it is held (`Held`), and doubtful states are
+  settled by `claude agents --json` — the tool's own busy/idle — run on a thread (`Check`). Grok
+  announces a queued prompt's start, so its hold is a short timer, with `idle_prompt` as backstop.
+- **Delivery is an outcome, not an assumption.** `Link::send` records the prompt as `Pending` (or
+  `Queued`, typed behind a running turn) and a `Started` carrying the same words — or the
+  protocol's own answer — makes it `Accepted`/`Failed`; 20 s without either is `Unconfirmed`. The
+  client polls `status` for it, so the server never waits. A slash or `!` command is not a prompt
+  and is typed untracked.
+- **State comes from events, and a broken link says so.** While a link is `Ready`,
+  `Session::working`/`asking`/`background` answer from it (`asking` still counts a screen menu
+  where the adapter doesn't carry every question — all of Grok's, Claude's plan approvals).
+  `Connecting` is start-up: the screen heuristics apply, since a trust or update dialog comes
+  before any protocol. `Broken` is terminal for that launch: the reason becomes `Session.error`
+  (shown first in the sidebar subtitle), `working` is false, `send`/`wait` fail with it — mmux does
+  not slide back to reading the screen. A hook-fed link can go deaf without anything closing, so a
+  turn it still takes for running on a screen that has shown no work for 45 s breaks it too.
+- **Versions.** Codex's app-server is experimental; an `initialize` or method the server rejects
+  breaks the link with the server's own message and the version it reported. Verified against
+  Codex 0.178.0, Claude Code 2.1.358 and Grok 1.0.122.
 
 ## Navigation, Focus, and Regions
 

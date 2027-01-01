@@ -135,8 +135,15 @@ mmux ls                          # projects + sessions: id, kind, name, state
 mmux read "Dev server" -n 80     # the last 80 lines of its output
 mmux ask "why is CI red?"        # new agent → wait → print its reply
 mmux wait s14 --last             # wait, then print the reply (exit 3 if it asks)
+mmux steer s14 "keep the old API"  # add to the turn it is running · mmux interrupt s14 stops it
 mmux start "TestFlight" --wait --tail 40 -t 1h -C ~/project  # run a script and await its exit
 ```
+
+Codex, Claude Code and Grok agents are driven through a **direct connection** behind their TUI
+(Codex's app-server, Claude's and Grok's hooks), so `send` reports whether the prompt was accepted,
+`wait` ends when the turn really ends, and permission questions arrive with their real options —
+see [Direct Connections](docs/03-usage.md#direct-connections). Every other agent is read off its
+screen, as before.
 
 Commands find the mmux for the current directory. Outside every running session they use the only
 running mmux; with more than one, pass `-C <dir>`.

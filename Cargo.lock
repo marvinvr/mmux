@@ -933,7 +933,7 @@ dependencies = [
 
 [[package]]
 name = "mmux"
-version = "0.13.23"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "bytes",

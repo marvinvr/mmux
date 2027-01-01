@@ -201,6 +201,16 @@ pub enum Cmd {
     /// Re-read every config (global, projects, workspace manifest) live — the `R` key.
     /// Refused, with each parse error, when any config fails to load.
     Reload,
+    /// Add `text` to the turn an agent is running, through its direct connection
+    /// (see [`crate::link`]): Codex takes it into the turn; Claude and Grok have it
+    /// typed in, where it lands when their TUI lets it.
+    Steer { target: String, text: String },
+    /// Stop the turn an agent is running.
+    Interrupt { target: String },
+    /// One hook call from the agent in the caller's pane (`mmux hook`, run by Claude
+    /// Code's and Grok's hooks): the event it reports, and — for a hook that waits on
+    /// a decision — what to do next in the answer.
+    Hook { event: Value },
 }
 
 fn yes() -> bool {
@@ -387,6 +397,11 @@ pub struct SessionInfo {
     /// indent. Only `ls` fills it in.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub nest: usize,
+    /// The agent's direct connection, when it was launched with one: while it is
+    /// `ready`, `working`, `needs_input` and `background` come from it, not the screen.
+    /// Absent for every other session — and from a pre-1.0 server's answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<crate::link::LinkInfo>,
 }
 
 /// A `description:` folded onto one line (a YAML block scalar may span several), for
@@ -435,6 +450,10 @@ pub struct NeedsInput {
     /// The last non-empty lines of its screen: the context the question comes with.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub screen: Vec<String>,
+    /// What a question that came over the agent's direct connection is about: the
+    /// command it wants to run, the files it wants to change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 /// A project, as `ls` reports it.
@@ -516,6 +535,9 @@ pub struct LastInfo {
     pub transcripts: Option<String>,
     /// The tail of its screen, for agents without a readable transcript.
     pub screen: String,
+    /// The final reply of its last turn, as its direct connection delivered it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<String>,
 }
 
 /// `last`/`ask`, as the client prints it.
@@ -524,7 +546,8 @@ pub struct Reply {
     pub id: String,
     pub name: String,
     pub reply: String,
-    /// `transcript` (the agent's own record of its answer) or `screen` (a scrape).
+    /// `link` (delivered over its direct connection), `transcript` (the agent's own
+    /// record of its answer) or `screen` (a scrape).
     pub source: String,
 }
 

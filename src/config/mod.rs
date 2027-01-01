@@ -144,6 +144,12 @@ pub struct ControlConfig {
     /// (which can start unsandboxed agents) should deny `~/.mmux/run` itself.
     #[serde(default = "default_true", rename = "from-panes")]
     pub from_panes: bool,
+    /// Talk to Codex, Claude Code and Grok through their own protocols behind their
+    /// screens (default: true; see [`crate::link`]). Off ⇒ those agents are driven the
+    /// way every other one is: typed into, and read off the screen. Applies from an
+    /// agent's next launch.
+    #[serde(default = "default_true")]
+    pub direct: bool,
 }
 
 /// Settings for git worktrees created from the git panel (`W`). A worktree opens as
@@ -575,6 +581,12 @@ impl Config {
     /// Whether programs inside the session's own panes may use the socket (default: true).
     pub fn control_from_panes(&self) -> bool {
         self.control.as_ref().map(|c| c.from_panes).unwrap_or(true)
+    }
+
+    /// Whether agents with an adapter are launched with a direct connection
+    /// (default: true).
+    pub fn control_direct(&self) -> bool {
+        self.control.as_ref().map(|c| c.direct).unwrap_or(true)
     }
 
     /// The effective idle-agent close delay: the configured one,

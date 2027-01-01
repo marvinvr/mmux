@@ -569,7 +569,9 @@ mmux ls                            # projects + sessions: id, kind, name, state,
 mmux status s12                    # state, title, and the last lines of its screen
 mmux read "Dev server" -n 80       # the last 80 lines of a process's output
 mmux new agent claude              # start an agent; prints its id (s14 Claude #3 — started …)
-mmux send s14 "fix the failing test"   # type a prompt and press Enter
+mmux send s14 "fix the failing test"   # hand it a prompt: accepted, queued or failed
+mmux steer s14 "keep the old API"  # add to the turn it is running
+mmux interrupt s14                 # stop the turn it is running
 mmux keys s14 Escape               # press keys: Enter, C-c, Up, Tab, F5, M-x, S-Tab …
 mmux answer s14 2                  # pick option 2 of the question/permission prompt it shows
 mmux restart "Dev server"          # start / stop / restart work on any session
@@ -591,7 +593,9 @@ mmux reload                        # what `R` does: apply an edited mmux.yaml li
 | `mmux ls` | Every project (sidebar order, with the agent templates `new agent` accepts) and every session: id, kind, name, state, title. A session another one started is indented under it, as in the sidebar (`--json`: `parent`, `nest`). Templates with a [`description`](04-configuration.md#agent) are listed one per line as `Name — description` (config order), and an agent's row ends with its template's (`--json`: `agent_descriptions` on the project, `description` on the session). |
 | `mmux status <t>` | One session's state and title plus its **status line** — the last few non-empty lines of its screen, where an agent keeps its own status and input box. |
 | `mmux read <t> [-n N]` | The last `N` lines (default 200, `0` = all) of its scrollback + screen as plain text. The way to read a dev server's errors. |
-| `mmux send <t> <text…>` | Types the text (as one bracketed paste when the program supports it), then presses Enter as a separate keystroke ~150 ms later so agent TUIs submit it. `--no-enter` skips the Enter; `-` as the text reads it from stdin (multi-line prompts). |
+| `mmux send <t> <text…>` | Types the text (as one bracketed paste when the program supports it), then presses Enter as a separate keystroke ~150 ms later so agent TUIs submit it. `--no-enter` skips the Enter; `-` as the text reads it from stdin (multi-line prompts). To a Codex, Claude or Grok agent with a [direct connection](#direct-connections) it then reports what became of the prompt: `accepted`, `queued`, `failed` (exit `1`) or `unconfirmed` (exit `5`). |
+| `mmux steer <t> <text…>` | Adds the text to the turn the agent is running ([direct connections](#direct-connections)); refused when no turn runs. `-` reads it from stdin. |
+| `mmux interrupt <t>` | Stops the turn the agent is running; refused when none does. |
 | `mmux answer <t> <choice>` | [Answers an agent that needs input](#answering-an-agent): `2` picks option 2 of the prompt on its screen, `yes`/`no` the first option starting with that word, any other text the one option whose label contains it — mmux moves the menu's cursor there and presses Enter. A `[y/n]` line gets `y`/`n`; an optionless notice continues on Enter (`continue`, `enter`, `ok`, `yes`); with no prompt on screen the answer is typed as a reply (+ Enter) — unless it reads like a pick (`2`, `yes`, an option label), which is refused with the screen shown; `--text` types it regardless. `--dismiss` clears a notification without typing anything. |
 | `mmux keys <t> <key>…` | Presses keys, tmux-style: `Enter` `Escape` `Tab` `BTab` `BSpace` `Space` `Up`/`Down`/`Left`/`Right` `Home`/`End` `PageUp`/`PageDown` `Delete` `Insert` `F1`–`F12`, a single character, with `C-` (Ctrl), `M-` (Alt) and `S-` (Shift) prefixes (aliases like `Esc`, `Return`, `PgUp`, `Del` work too). Any other word is typed as text. |
 | `mmux new agent [template] [-p project] [--prompt "…"]` | Starts an agent from a template (by name or command, e.g. `claude`; default: the first), optionally with a first prompt (`-` reads it from stdin). An unknown template is refused with the project's templates and their descriptions. |
@@ -599,7 +603,7 @@ mmux reload                        # what `R` does: apply an edited mmux.yaml li
 | `mmux start <t> [--wait]` / `restart <t> [--wait]` | Starts a session that isn't running (stopped, exited, or failed); restarts one regardless. Processes keep the [one-dev-stack](#worktrees) rule. `--wait` waits on the returned session id, with the same flags and exit codes as `wait`. |
 | `mmux stop <t> [--force]` | Stops a process in place (running its `stop:` teardown, like `x`); on an agent or terminal it is `close` — refused while busy unless `--force`. |
 | `mmux close <t> [--force]` | Closes an agent or terminal. Refused while an agent is working or a terminal is running, unless `--force` — except `mmux close self`, which closes the caller's own pane without it. |
-| `mmux last <t>` | The agent's last reply. Claude, Codex, Pi and Grok answers come from the agent's own transcript (just the words, no TUI chrome); anything else falls back to the last ~40 lines of its screen. `--json` says which (`"source": "transcript"` or `"screen"`). |
+| `mmux last <t>` | The agent's last reply. Claude, Codex, Pi and Grok answers come from the agent's own transcript (just the words, no TUI chrome); anything else falls back to the last ~40 lines of its screen. `--json` says which (`"source": "transcript"` or `"screen"`) — or `"link"`, when the agent's [direct connection](#direct-connections) delivered the turn's final message itself. |
 | `mmux wait <t> [--idle\|--exit] [-t 10m] [--settle 1.5s] [--tail N] [--no-background] [--last]` | Blocks until the agent is done (`--idle`, the default): not working, nothing queued for it, quiet for the settle time — and it either worked since the last input it was sent, or ignored that input for 20 s (only `send`, a first prompt, or `keys` with `Enter`/`C-m`/`C-j` count as input). For a Claude agent its transcript must also show the turn on that input has come to rest, and for a Claude or Grok agent no background work (see *Background work* below) may be running (nor have finished within the settle time — it wakes the agent); `--no-background` stops at the idle prompt instead. `--exit` waits for the session to end instead. Processes always wait for exit and final output, and print the child's exit status. mmux returns `0` for success or `4` for failure. Exits `2` on timeout, and `3` when an agent [needs input](#answering-an-agent) for at least 0.5 s, printing what it asks. `--tail N` adds the final N output lines (`0` = all). `--last` prints, after a successful wait, the same reply [`mmux last`](#controlling-mmux-from-scripts--agents) prints (with `--json`, a second JSON object). Exit 3, 2 and 4 print the same report as without the flag. |
 | `mmux ask [--agent <template>] [-p project] [--to <t>] [-t 10m] [--close] <prompt…>` | [Ask an agent](#asking-an-agent) and print its answer. |
 | `mmux worktree new [branch] [-p project] [--agent <template>] [--prompt "…"]` | Cuts a [worktree](#worktrees) off the project's repository, like `w` (an existing branch is checked out; a new one branches from what the main checkout has out; no name = a generated one), without moving your view. Env files are copied and `worktrees.setup` runs as usual. With `--agent` or `--prompt` it also starts an agent in it (prints its id). Address the worktree afterwards by its branch: `-p <branch>`, `<branch>/<name>`. |
@@ -728,6 +732,59 @@ has settled after the answer. When no choices could be read (only a
 notification), the report says so; read the screen it shows, and if nothing is actually being asked,
 `mmux answer <t> --dismiss` clears the flag.
 
+### Direct Connections
+
+Codex, Claude Code and Grok are not only typed into and read off the screen: every agent of those
+tools that mmux launches also gets a second, structured connection behind its TUI. The pane is the
+same real TUI and you can type into it at any time — but "working", "asking", "done" and the reply
+come from the tool itself, not from what its screen looks like.
+
+| Tool | How | What goes over it |
+| --- | --- | --- |
+| **Codex** | A private `codex app-server` per agent (its socket under `~/.mmux/run/`, owner-only); the pane runs `codex --remote` against it and mmux is a second client. | Prompts, steering, interrupt, turn start/end, the final reply, approvals with their real decisions, the conversation id. |
+| **Claude Code** | Hooks added for that one launch with `--settings` (your own settings and hooks stay as they are and keep running); each runs `mmux hook claude`. | Turn start/end, interrupts and API failures, the final reply, background tasks, permission requests and `AskUserQuestion` with their options. Prompts are still typed in, and confirmed by the hook. |
+| **Grok** | One file, `~/.grok/hooks/mmux.json` (`$GROK_HOME/hooks/`), whose command does nothing unless it runs in a pane mmux launched with a connection; each runs `mmux hook grok`. | Turn start/end, cancels, the final reply, background tasks. Prompts are typed in; its permission and question dialogs are still read off, and answered on, the screen. |
+
+What that changes:
+
+- **`mmux send`** says what became of the prompt: `accepted` (its turn started), `queued` (typed
+  behind a running turn — the tool runs it next), `failed` (exit `1`, with the tool's reason) or
+  `unconfirmed` (typed, but no turn was seen to start within 20 s: exit `5`). `--json` adds
+  `"delivery"`. A slash or `!` command is the TUI's own and is typed as before, with no verdict;
+  so is anything sent with `--no-enter`.
+- **`mmux steer <t> <text>`** adds to the turn that is running: Codex takes it into the turn; for
+  Claude and Grok it is typed in, and lands when their TUI takes it (`queued`). Without a running
+  turn it is refused — use `send`. **`mmux interrupt <t>`** stops the running turn (Codex:
+  `turn/interrupt`; Claude: Escape; Grok: Ctrl+C) and is refused when none runs. Both work on any
+  agent: without a connection, `steer` types and `interrupt` presses Escape.
+- **`mmux wait`** ends when the turn ends — the tool's own event — and, for Claude and Grok, when
+  the background work it reported is gone too (`--no-background` as before). No settle guess: a
+  prompt still on its way in, a queued one, or a running turn keeps it waiting.
+- **Questions carry their real options.** A Codex approval or a Claude permission request arrives
+  as data: `asks:` names it, `about:` is the command or file, and `choices:` are the decisions the
+  tool offers. `mmux answer` sends the chosen decision over the connection; words instead of a
+  choice decline it with those words as the reason (`mmux answer s3 "use the staging db"`).
+  Claude's `AskUserQuestion` is answered with an option or free text. The dialog stays on the
+  agent's screen the whole time, and answering it there works exactly as before. These choices
+  are the tool's decisions, which its on-screen dialog may word or number differently — so the
+  report shows no screen beside them. **mmux never answers by itself**: nothing is approved
+  unless you, or a caller of `mmux answer`, say so.
+- **`mmux last`** returns the final message the tool delivered (`"source": "link"`); a freshly
+  resumed agent that hasn't finished a turn yet falls back to its transcript.
+- **The sidebar** spinner and `?` follow the same state, and `mmux status` adds a `connection:` line.
+
+A connection is `connecting` until the tool speaks (during a start-up dialog such as Claude's trust
+prompt or Codex's "Update available", which mmux still reads off the screen), then `ready`. If it
+**breaks** — the Codex app-server died, the hooks stopped reporting — the row turns red with the
+reason, `mmux ls` says `disconnected`, and `send`/`wait` fail with it (exit `1`) rather than
+quietly falling back to reading the screen. The agent itself is still there: `mmux read` shows its
+screen, you can type into it, and `mmux restart <t>` reconnects and resumes the conversation.
+
+Still read off the screen: every tool without an adapter (Pi, any custom agent), agents launched
+with [`control: direct: false`](04-configuration.md#control), start-up dialogs, Grok's permission
+and question dialogs, Claude's plan-approval and other menus that no hook announces, and a
+question whose hook is gone (its dialog is then answered through the screen, as before).
+
 **Which mmux.** A command talks to the session for the current directory — the project itself, a
 workspace it belongs to, or the project a worktree was cut from. Inside an mmux pane it talks to
 that mmux. When the directory is outside every running session and exactly one mmux is running,
@@ -749,6 +806,10 @@ otherwise (`idle 42s`); `!` marks a bell nobody has looked at. Other sessions re
 `mmux wait` decides with — plus `exit_code` once a child has been reaped and `start_pending` during
 a process handover.
 
+With a [direct connection](#direct-connections), `working` is the tool's own "a turn is running",
+the JSON adds `link` (`via`, `state`: `connecting`/`ready`/`broken`, `turn`, `turn_failure`,
+`delivery`), and an agent whose connection broke reads `disconnected`.
+
 **Background work.** A Claude or Grok agent can start work that outlives its turn — sub-agents,
 shells and monitors run in the background — and is woken by it when it finishes, so an empty prompt
 doesn't mean it's done. mmux reads that work off the screen: the footer under Claude's input box (the
@@ -757,7 +818,7 @@ doesn't mean it's done. mmux reads that work off the screen: the footer under Cl
 `Monitor …` row counts when its Watchers header is off screen, and `◎ 1 monitor still running`
 counts when Grok summarises instead of listing), so the agent reads `working`, and
 `mmux status` says what it's waiting on: `working (background: 2 agents, 1 shell)`; the JSON has
-`background` (`{"agents":2,"shells":1}`, also `monitors`, `tasks`) while it runs and
+`background` (`{"agents":2,"shells":1}`, also `monitors`, `tasks`; from the tool's own `Stop` hook rather than the screen when the agent has a direct connection) while it runs and
 `background_idle_ms` for how long ago it was last seen. `wait` and `ask` hold on until it's gone,
 which a long-running background job — a dev server started with `run_in_background` — never is: such
 a wait runs into its timeout, and the timeout message says background work held it. Pass

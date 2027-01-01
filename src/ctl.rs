@@ -46,11 +46,35 @@ const EXIT_OUTCOME_UNKNOWN: i32 = 5;
 /// How long an agent must have been asking before `wait` stops for it, so a menu that
 /// only flashes past mid-turn doesn't end the wait.
 const ASK_SETTLE: Duration = Duration::from_millis(500);
+/// How long a linked agent's turn must have been over before `wait` calls it done:
+/// the end is an event, not a guess, so only long enough for a queued prompt or a
+/// follow-up question to show.
+const LINK_SETTLE: Duration = Duration::from_millis(400);
+/// How long `send` waits to learn what became of a prompt. The server gives up on
+/// one (`unconfirmed`) sooner than this.
+const DELIVERY_WAIT: Duration = Duration::from_secs(30);
 
 /// The verbs this module owns — checked by [`crate::cli`] before anything else.
 pub const VERBS: &[&str] = &[
-    "ls", "status", "read", "last", "send", "keys", "answer", "new", "start", "stop", "restart",
-    "close", "wait", "ask", "worktree", "commit", "reload",
+    "ls",
+    "status",
+    "read",
+    "last",
+    "send",
+    "keys",
+    "answer",
+    "new",
+    "start",
+    "stop",
+    "restart",
+    "close",
+    "wait",
+    "ask",
+    "worktree",
+    "commit",
+    "reload",
+    "steer",
+    "interrupt",
 ];
 
 /// Whether `arg` is a control verb.
@@ -246,6 +270,9 @@ pub fn run(args: &[String]) -> Result<()> {
         let done: Done = serde_json::from_value(resp.data)?;
         return run_wait_target(&a, &ctx, &done.session.id);
     }
+    if matches!(a.verb.as_str(), "send" | "steer") {
+        return report_delivery(&a, &ctx, resp);
+    }
     if a.json {
         println!("{}", serde_json::to_string_pretty(&resp)?);
         return Ok(());
@@ -295,6 +322,20 @@ fn build(a: &Args) -> Result<Cmd> {
                 enter: !a.no_enter,
             }
         }
+        "steer" => {
+            let mut text = a.pos[1.min(a.pos.len())..].join(" ");
+            if text == "-" {
+                text = stdin_text()?;
+            }
+            if text.trim().is_empty() {
+                bail!("`mmux steer` needs a target and the text to add to its turn");
+            }
+            Cmd::Steer {
+                target: target()?,
+                text,
+            }
+        }
+        "interrupt" => Cmd::Interrupt { target: target()? },
         "keys" => {
             if a.pos.len() < 2 {
                 bail!(
@@ -513,9 +554,12 @@ impl Ctx {
             }
             _ => None,
         };
-        let (reply, source) = match transcript {
-            Some(text) => (text, "transcript"),
-            None => (info.screen, "screen"),
+        // What its link delivered is the turn's final message itself. A launch that
+        // hasn't finished a turn yet (just resumed) has none: its transcript does.
+        let (reply, source) = match (info.reply, transcript) {
+            (Some(text), _) => (text, "link"),
+            (None, Some(text)) => (text, "transcript"),
+            (None, None) => (info.screen, "screen"),
         };
         Ok(Reply {
             id: info.id,
@@ -563,6 +607,106 @@ fn is_idle(s: &SessionInfo, settle: Duration, background: bool) -> bool {
         Some(age) => s.worked_since_input || age >= INPUT_GRACE.as_millis() as u64,
     };
     quiet && answered
+}
+
+/// "Done", for an agent with a direct connection: `None` while the connection isn't
+/// up (the screen heuristics still answer then — it is booting). Once it is, the
+/// turn is over when the agent said so: no turn running, no prompt of ours still on
+/// its way in, and (with `background`) no background work left that would wake it.
+fn link_idle(s: &SessionInfo, background: bool) -> Option<bool> {
+    let link = s.link.as_ref().filter(|l| l.state == "ready")?;
+    if s.status != "running" {
+        return Some(true);
+    }
+    let undelivered = link
+        .delivery
+        .as_ref()
+        .is_some_and(|d| matches!(d.state.as_str(), "pending" | "queued"));
+    Some(
+        !link.turn
+            && !undelivered
+            && !s.input_pending
+            && !(background && s.background.is_some())
+            && s.idle_for_ms.unwrap_or(0) >= LINK_SETTLE.as_millis() as u64,
+    )
+}
+
+/// After `send`/`steer`: for an agent with a direct connection, wait for what became
+/// of the prompt and say so — `accepted` (its turn started, or took it), `queued`
+/// (it waits behind the running turn), `failed` (exit 1) or `unconfirmed` (typed,
+/// but no turn was seen to start: exit 5, like any unknown outcome). Anything else
+/// was typed into a terminal, and is reported as that.
+fn report_delivery(a: &Args, ctx: &Ctx, resp: Response) -> Result<()> {
+    let mut done: Done = serde_json::from_value(resp.data.clone())?;
+    let sent = |s: &SessionInfo| s.link.as_ref().and_then(|l| l.delivery.clone());
+    let Some(first) = sent(&done.session).filter(|_| !a.no_enter) else {
+        if a.json {
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+            return Ok(());
+        }
+        return print_human(a, resp);
+    };
+    let deadline = Instant::now() + DELIVERY_WAIT;
+    let mut delivery = first.clone();
+    // `queued` is an answer already when the agent is mid-turn; `pending` isn't.
+    while delivery.state == "pending" && Instant::now() < deadline {
+        std::thread::sleep(POLL_EVERY);
+        let now = match ctx.status(&done.session.id) {
+            Ok(s) => s.session,
+            Err(e) => fail(a, e),
+        };
+        delivery = match sent(&now) {
+            Some(d) if d.seq == first.seq => d,
+            // Another send took its place: what became of ours is no longer known.
+            _ => crate::link::DeliveryInfo {
+                seq: first.seq,
+                state: "unconfirmed".into(),
+                error: None,
+            },
+        };
+        done.session = now;
+    }
+    let who = format!("{} {}", done.session.id, done.session.name);
+    let (line, code) = match delivery.state.as_str() {
+        "accepted" => (format!("{who} — accepted"), 0),
+        "queued" => (
+            format!("{who} — queued behind its running turn"),
+            0,
+        ),
+        "failed" => (
+            format!(
+                "{who} — failed: {}",
+                delivery.error.as_deref().unwrap_or("the agent refused it")
+            ),
+            1,
+        ),
+        _ => (
+            format!(
+                "{who} — unconfirmed: the prompt was typed, but no turn was seen to start (check `mmux status {}`)",
+                done.session.id
+            ),
+            EXIT_OUTCOME_UNKNOWN,
+        ),
+    };
+    if a.json {
+        let mut data = serde_json::to_value(&done)?;
+        data["delivery"] = delivery.state.clone().into();
+        let mut response = Response::ok(data);
+        if code != 0 {
+            response.ok = false;
+            response.error = Some(line);
+            response.outcome_unknown = code == EXIT_OUTCOME_UNKNOWN;
+        }
+        print_json(&response);
+    } else if code == 0 {
+        println!("{line}");
+    } else {
+        eprintln!("mmux: {line}");
+    }
+    if code != 0 {
+        std::process::exit(code);
+    }
+    Ok(())
 }
 
 /// Processes finish only after their child is reaped and all output is drained.
@@ -656,15 +800,30 @@ fn wait_for(
             if is_asking(&s.session) {
                 return Ok(WaitEnd::NeedsInput(s.clone()));
             }
+            // A lost connection can't say when the turn ends, and the screen is not
+            // asked instead: better an error than a guess passed off as "done".
+            if let Some(why) = s
+                .session
+                .link
+                .as_ref()
+                .filter(|l| l.state == "broken" && !exit && s.session.status == "running")
+            {
+                return Err(format!(
+                    "{id}: its {} connection is lost ({}) — `mmux read {id}` shows its screen, `mmux restart {id}` reconnects",
+                    why.via,
+                    why.error.as_deref().unwrap_or("no reason given")
+                )
+                .into());
+            }
             let done = if process {
                 process_finished(&s.session)
             } else {
                 match exit {
                     true => s.session.status != "running",
-                    false => {
+                    false => link_idle(&s.session, background).unwrap_or_else(|| {
                         is_idle(&s.session, settle, background)
                             && turn_settled(transcript.as_ref(), &s.session)
-                    }
+                    }),
                 }
             };
             if done {
@@ -928,6 +1087,9 @@ fn needs_input_report(s: &SessionInfo) -> String {
     if let Some(q) = prompt.and_then(|p| p.question.as_deref()) {
         out.push_str(&format!("\nasks: {q}"));
     }
+    if let Some(detail) = &n.detail {
+        out.push_str(&format!("\nabout: {detail}"));
+    }
     if let Some(text) = &n.notification {
         out.push_str(&format!("\nnotification: {text}"));
     }
@@ -1065,6 +1227,14 @@ fn print_human(a: &Args, resp: Response) -> Result<()> {
                 };
                 println!("answer: mmux answer {} {how}", i.id);
             }
+            if let Some(l) = &i.link {
+                let turn = match (l.turn, &l.turn_failure) {
+                    (true, _) => " · turn running".to_string(),
+                    (false, Some(why)) => format!(" · last turn ended early: {why}"),
+                    (false, None) => String::new(),
+                };
+                println!("connection: {} — {}{turn}", l.via, l.state);
+            }
             if let Some(e) = &i.error {
                 println!("error: {e}");
             }
@@ -1177,6 +1347,10 @@ fn state_word(s: &StatusInfo) -> String {
 fn state(s: &SessionInfo) -> String {
     let word = match (s.status.as_str(), s.kind.as_str()) {
         ("running", "agent") if s.needs_input.is_some() => "needs-input",
+        // Its connection is gone and the screen isn't read instead: not known.
+        ("running", "agent") if s.link.as_ref().is_some_and(|l| l.state == "broken") => {
+            "disconnected"
+        }
         ("running", "agent") if s.working || s.background.is_some() => "working",
         ("running", "agent") => "idle",
         (status, _) => status,
@@ -1206,7 +1380,15 @@ prints the raw response instead of text.
     mmux status <t>                 One session: state, title, last lines of its screen
     mmux read <t> [-n N]            Last N lines of output (default 200, 0 = all)
     mmux send <t> <text…>           Type text, then press Enter (--no-enter: don't).
-                                    `-` as the text reads it from stdin.
+                                    `-` as the text reads it from stdin. A Codex,
+                                    Claude or Grok agent with a direct connection
+                                    answers for the prompt: accepted, queued (behind
+                                    its running turn), failed (exit 1) or unconfirmed
+                                    (no turn seen to start: exit 5).
+    mmux steer <t> <text…>          Add text to the turn an agent is running (Codex:
+                                    into the turn; Claude/Grok: typed, taken when
+                                    their TUI does). Refused when no turn runs.
+    mmux interrupt <t>              Stop the turn an agent is running.
     mmux keys <t> <key>…            Press keys: Enter Escape Tab BTab BSpace Space
                                     Up Down Left Right Home End PageUp PageDown
                                     Delete Insert F1-F12, C-x (Ctrl), M-x (Alt),
@@ -1235,8 +1417,9 @@ prints the raw response instead of text.
     mmux close <t> [--force]        Close an agent/terminal (refused while busy
                                     unless --force); stop a process. `close self`
                                     closes your own pane, no --force needed
-    mmux last <t>                   An agent's last reply (Claude/Codex/Pi/Grok: from
-                                    its transcript; others: the end of its screen)
+    mmux last <t>                   An agent's last reply (over its direct connection,
+                                    else Claude/Codex/Pi/Grok: from its transcript;
+                                    others: the end of its screen)
     mmux wait <t> [--idle|--exit] [-t 10m] [--settle 1.5s] [--tail N] [--no-background] [--last]
                                     Block until the agent has finished working on
                                     what it was sent (--idle, the default), or
@@ -1631,6 +1814,7 @@ mod tests {
             description: None,
             parent: None,
             nest: 0,
+            link: None,
         }
     }
 
@@ -1782,6 +1966,7 @@ mod tests {
             ]),
             notification: Some("Claude needs your permission to use Bash".into()),
             screen: vec!["$ rm -rf build".into()],
+            detail: None,
         });
         s
     }

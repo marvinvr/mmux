@@ -307,7 +307,10 @@ fn radio_menu(lines: &[&str]) -> Option<Prompt> {
     }
     found.reverse();
     let first = found.first()?.0;
-    let numbered = found.iter().zip(1..).all(|((_, c), n)| c.n == n);
+    // From 1 and rising, but not always every number: Grok 1.0.122 leaves a key out
+    // (`1`, `3`, `4`, `5`) when a row it would belong to isn't offered.
+    let numbered = found.first().is_some_and(|(_, c)| c.n == 1)
+        && found.windows(2).all(|w| w[0].1.n < w[1].1.n);
     if found.len() < 2 || !numbered {
         return None;
     }
@@ -713,6 +716,24 @@ mod tests {
   1/4:select  │  Tab:next option  │  ←/→:scope  │  Ctrl+o:always-approve  │  Ctrl+c:cancel
 ";
 
+    /// Grok 1.0.122's: a key is skipped, and the always-approve row has none.
+    const GROK_PERMISSION_GAPPED: &str = "\
+   ◆ Fetch example.com response headers… 1m0s                   1m2s ⇣20.3k [↓][stop]
+  ┃
+  ┃  ›  Fetch example.com response headers
+  ┃  │ curl -sI https://example.com
+  ┃  ←/→ widen/narrow scope · e edit pattern
+  ┃
+  ┃  1 (○) Always allow: curl -sI
+  ┃  3 (●) Yes, proceed
+  ┃  4 (○) No, reject (type to add feedback)
+  ┃  5 (○) Never allow: curl -sI
+  ┃    (○) Yes, and don't ask again for anything (always-approve mode)
+  ┃
+
+  1/5:select  │  Tab:next option  │  ←/→:scope  │  e:edit pattern  │  Ctrl+c:cancel
+";
+
     /// Grok's question tool: nothing marked, the cursor a highlight, a free-text row.
     const GROK_QUESTION: &str = "\
    ◆ Waiting on answers for Which color do you prefer?            8.8s ⇣21.2k [stop]
@@ -815,6 +836,19 @@ The dialog asks: Enter to continue · Esc to cancel
 
     #[test]
     fn reads_and_answers_grok_s_radio_menus() {
+        let g = parse(&screen(GROK_PERMISSION_GAPPED)).unwrap();
+        assert_eq!(
+            g.choices.iter().map(|c| c.n).collect::<Vec<_>>(),
+            [1, 3, 4, 5]
+        );
+        assert_eq!(
+            g.question.as_deref(),
+            Some("Fetch example.com response headers: curl -sI https://example.com")
+        );
+        // Its own key picks a row, whatever its place in the list.
+        assert!(matches!(plan(Some(&g), "yes"), Ok(Plan::Press(c)) if c.n == 3));
+        assert!(matches!(plan(Some(&g), "no"), Ok(Plan::Press(c)) if c.n == 4));
+        assert!(plan(Some(&g), "2").is_err());
         let p = parse(&screen(GROK_PERMISSION)).unwrap();
         assert!(p.keyed);
         assert_eq!(

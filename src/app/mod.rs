@@ -333,7 +333,12 @@ impl App {
         // processes included — is born knowing its `MMUX_SOCKET`.
         let control = match config.control_enabled() {
             true => match crate::control::Server::start(&root) {
-                Ok(server) => Some(server),
+                Ok(server) => {
+                    // Holding the socket, this is the directory's one mmux: any Codex
+                    // app-server still filed under it was orphaned by a crash.
+                    crate::link::codex::reap_stale();
+                    Some(server)
+                }
                 Err(e) => {
                     warnings.push(format!("control socket off — {e}"));
                     None
@@ -889,6 +894,11 @@ pub fn run(ws: Workspace) -> Result<()> {
     // quit, or the update restart below — restores them with each one's freshest cwd.
     if res.is_ok() {
         app.save_final_state();
+    }
+    // Close every agent's direct connection — a Codex app-server is a child of its
+    // own, which neither the PTY hang-up nor a self-update's exec would take down.
+    for s in &mut app.sessions {
+        s.link = None;
     }
 
     disable_raw_mode()?;

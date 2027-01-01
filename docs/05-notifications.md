@@ -20,7 +20,11 @@ are currently looking at (see `only_when_unfocused`).
 loss of focus, which an mmux pane never does. So mmux raises them for a Grok agent: `needs input`
 (with the question) when a permission dialog or question appears on its screen, and `finished` when
 a turn ends — its `[stop]` footer goes — with no background work left to wake it. They go out like
-any other notification below, but don't mark the agent as asking; its screen does that.
+any other notification below, but don't mark the agent as asking; its screen does that. With a
+[direct connection](03-usage.md#direct-connections) (the default), `finished` follows Grok's own
+`Stop` hook instead of its footer.
+
+An agent whose direct connection is lost raises one `connection lost` notification, with the reason.
 
 The bell also lights a **terminal** or **process** row **green** until you focus it. **Agent** rows
 use a different, more reliable cue for working/ready — explicit `OSC 9;4` progress state when the

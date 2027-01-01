@@ -18,6 +18,12 @@ pub fn run() -> Result<()> {
     if crate::ctl::is_call(&args) {
         return crate::ctl::run(&args);
     }
+    // What an agent's hooks run to report to the mmux they live in. Silent, and never
+    // a failure: the agent's TUI would print it.
+    if args.first().map(String::as_str) == Some("hook") {
+        crate::link::hooks::run(&args[1..]);
+        return Ok(());
+    }
     if args.iter().any(|a| a == "-h" || a == "--help") {
         print_help();
         return Ok(());
@@ -198,6 +204,9 @@ CONTROL (drive a running session from scripts/agents; add --json for JSON):
     mmux ls                     Projects and sessions with ids (s3), state, title
     mmux status|read <t>        A session's state + status line / its output
     mmux send <t> <text>        Type a prompt and press Enter  ·  mmux keys <t> C-c …
+                                (Codex/Claude/Grok: reports accepted, queued or failed)
+    mmux steer <t> <text>       Add to the turn an agent is running
+    mmux interrupt <t>          Stop the turn an agent is running
     mmux answer <t> <2|yes|no|text>  Answer an agent's question/permission prompt or a
                                      blocking notice — `continue` presses its Enter (--text: type it)
     mmux new agent|terminal     Start one (-p project, template, --prompt, --cmd)
@@ -420,6 +429,8 @@ CONTROL — drive a running session from scripts and agents
       mmux read "Dev server" -n 80   # the last 80 lines of its output
       mmux new agent claude          # start an agent (-p project) -> prints its id
       mmux send s12 "fix the failing test"   # type a prompt + Enter (`-` = stdin)
+      mmux steer s12 "keep the old API"      # add to the turn it is running
+      mmux interrupt s12             # stop the turn it is running
       mmux keys s12 Escape           # press keys: Enter C-c Up Tab …
       mmux answer s12 2              # pick option 2 of its question/permission
                                      #   prompt (yes/no/option text work too;
@@ -478,6 +489,20 @@ CONTROL — drive a running session from scripts and agents
       control:
         enabled: true      # serve the socket at all
         from-panes: true   # false: only callers OUTSIDE this session's panes
+        direct: true       # false: no direct connections (below)
+
+    Codex, Claude Code and Grok agents get a direct connection behind their TUI:
+    a private `codex app-server` per Codex agent; hooks for Claude (added per
+    launch with --settings) and Grok (one file, ~/.grok/hooks/mmux.json, inert
+    outside mmux), which run `mmux hook`. Their working/asking/done state and
+    reply then come from the tool, not its screen: `send` reports accepted,
+    queued, failed (exit 1) or unconfirmed (exit 5); `wait` ends with the turn
+    (and its background work); Codex approvals and Claude permission requests
+    arrive with their real choices and `answer` replies over the connection —
+    mmux itself never approves anything. A connection that breaks is shown on
+    the row and fails `send`/`wait` rather than falling back to the screen;
+    `mmux restart <t>` reconnects. Other agents, start-up dialogs and Grok's
+    permission dialogs are read off the screen as before.
 
 FIELD REFERENCE
     top level   name (str, optional) · agents[] · processes[] · git-panel (optional)
@@ -495,6 +520,7 @@ FIELD REFERENCE
                 once in a new checkout) · reap (how long a finished worktree idles
                 before it's cleared away: 30m default, 2h, 90s, or `off`)
     control     enabled (bool, default true) · from-panes (bool, default true)
+                · direct (bool, default true)
     close-idle-agents  how long an agent may idle before it's closed — only when its
                 project's working tree is clean: 36h default, 2d, 90m, or `off`
     auto-update enabled (bool, default true; Homebrew, npm + script-installed binaries —

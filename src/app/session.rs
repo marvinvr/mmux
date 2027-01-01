@@ -8,6 +8,7 @@
 use crate::agent::Tool;
 use crate::background::Background;
 use crate::config::{AgentDef, ProcessDef};
+use crate::link::{Link, Phase};
 use crate::pane::{Notify, Pane};
 use crate::prompt::Prompt;
 use std::collections::BTreeMap;
@@ -33,6 +34,15 @@ const STARTUP_GRACE: Duration = Duration::from_secs(30);
 /// How long a prompt still on screen after input is taken for the program not having
 /// redrawn yet, rather than for it asking again.
 const PROMPT_INPUT_GRACE: Duration = Duration::from_millis(750);
+
+/// How long the dialog of a question answered through the agent's link may stay on
+/// screen before it counts as a question again: the answer travels by the hook's
+/// next poll, and the tool then has to redraw.
+const ANSWER_LANDS: Duration = Duration::from_secs(3);
+
+/// How long a hook-fed link's turn may go on "running" while the agent's screen
+/// shows none of the signs of work, before the hooks are taken for lost.
+const LINK_DEAF: Duration = Duration::from_secs(45);
 
 /// A notification from an agent that had already been quiet this long is a reminder
 /// ("Claude is waiting for your input", a minute after it finished), not a question:
@@ -227,6 +237,21 @@ pub struct Session {
     /// When background work was last seen running, stamped every tick — so `mmux wait`
     /// can tell "it just finished, the turn it wakes is about to start" from quiet.
     pub last_background_at: Option<Instant>,
+    /// Whether launching this agent opens a [`Link`] to it, when its tool has an
+    /// adapter: [`control: direct:`](crate::config::ControlConfig::direct). Set by the
+    /// app when the row is created and refreshed on reload, like `mmux_note`.
+    pub direct: bool,
+    /// The structured connection behind this agent's screen, for the launch that is
+    /// running: while it is ready, "working", "asking" and "done" come from it rather
+    /// than from the screen. Dropped with the pane. See [`crate::link`].
+    pub link: Option<Link>,
+    /// When a question was last answered through the link. Its dialog stays on the
+    /// screen for a moment after; see [`asking`](Self::asking).
+    pub link_answered_at: Option<Instant>,
+    /// The row's error is the link's "nothing heard yet" — cleared when it speaks.
+    link_quiet: bool,
+    /// Since when a linked turn has been "running" on a screen that shows no work.
+    link_deaf_since: Option<Instant>,
 }
 
 /// What an agent is waiting on someone for — see [`Session::asking`].
@@ -237,6 +262,8 @@ pub struct Asking {
     pub prompt: Option<Prompt>,
     /// The text of the notification it raised, if it raised one with text.
     pub notification: Option<String>,
+    /// What a [`Link`]'s question is about: the command, the files.
+    pub detail: Option<String>,
 }
 
 impl Session {
@@ -274,6 +301,11 @@ impl Session {
             last_background_at: None,
             was_busy: false,
             notes: Vec::new(),
+            direct: false,
+            link: None,
+            link_answered_at: None,
+            link_quiet: false,
+            link_deaf_since: None,
         }
     }
 
@@ -360,6 +392,9 @@ impl Session {
         if let Some(p) = self.pane.as_mut() {
             p.kill();
         }
+        // The old launch's connection goes before the new one opens: Codex keeps a
+        // conversation in the server that loaded it and won't resume it in a second.
+        self.link = None;
         // Append any Claude/Codex/Pi/Grok resume flags. The first launch *creates* the
         // session (`--session-id`); after that, and for a restored agent, launches
         // *resume* it (`--resume`, `--session-id`, or `codex resume`). A resume whose
@@ -370,18 +405,43 @@ impl Session {
             r.forget_if_missing(&self.recipe.cwd, &self.recipe.env);
             r.mark_launch();
         }
-        let args = self.launch_argv();
-        match Pane::spawn(
-            &self.recipe.cmd,
-            &args,
-            &self.recipe.cwd,
-            &self.pane_env(),
-            rows,
-            cols,
-        ) {
+        let mut env = self.pane_env();
+        let (opened, unlinked) = match self.open_link(&env) {
+            Ok(opened) => (opened, None),
+            Err(why) => (None, Some(why)),
+        };
+        let (mut wrap, link_args) = match opened {
+            Some(o) => {
+                env.extend(o.env);
+                self.link = Some(o.link);
+                (o.wrap, o.args)
+            }
+            None => (Vec::new(), Vec::new()),
+        };
+        let mut args = self.launch_argv(&link_args);
+        // A wrapper runs in front of the tool's own command, which a bare `sh` would
+        // look up on PATH: resolve a path-like one against the cwd first, as the pane
+        // does.
+        let cmd = match wrap.is_empty() {
+            true => self.recipe.cmd.clone(),
+            false => {
+                let tool = match self.recipe.cmd.contains('/') {
+                    true => self.recipe.cwd.join(&self.recipe.cmd),
+                    false => PathBuf::from(&self.recipe.cmd),
+                };
+                let cmd = wrap.remove(0);
+                wrap.push(tool.to_string_lossy().into_owned());
+                wrap.append(&mut args);
+                args = wrap;
+                cmd
+            }
+        };
+        match Pane::spawn(&cmd, &args, &self.recipe.cwd, &env, rows, cols) {
             Ok(p) => {
                 self.pane = Some(p);
-                self.error = None;
+                // Launched without its connection: say so, rather than let the screen
+                // reading that follows pass for the real thing.
+                self.error = unlinked.map(|why| format!("no direct connection ({why})"));
                 self.launched_at = Some(Instant::now());
                 self.idle_carry = Duration::ZERO;
                 // Subsequent (re)starts of this agent should resume the session
@@ -392,9 +452,32 @@ impl Session {
             }
             Err(e) => {
                 self.pane = None;
+                self.link = None;
                 self.error = Some(e.to_string());
             }
         }
+    }
+
+    /// Open this launch's [`Link`], if the agent's tool has an adapter and
+    /// [`direct`](Self::direct) is on. `Err`: it should have one and couldn't.
+    fn open_link(
+        &self,
+        env: &BTreeMap<String, String>,
+    ) -> Result<Option<crate::link::Opened>, String> {
+        let Some(r) = self.agent.as_ref().filter(|_| self.direct) else {
+            return Ok(None);
+        };
+        crate::link::open(
+            r.tool,
+            &crate::link::Launch {
+                cmd: &self.recipe.cmd,
+                cwd: &self.recipe.cwd,
+                env,
+                handle: &self.handle(),
+                note: self.mmux_note.as_deref(),
+                resume: r.id.as_deref().filter(|_| r.resume),
+            },
+        )
     }
 
     /// Take `next` — the recipe a [reload](super::App::reload) derived from this
@@ -447,8 +530,11 @@ impl Session {
     /// and the resume flags, then any first prompt. The note goes ahead of the resume
     /// flags because Codex's `-c` must precede its `resume <id>` subcommand, and ahead
     /// of the prompt because Claude's must precede the `--` that a prompt may bring.
-    fn launch_argv(&mut self) -> Vec<String> {
+    /// `link` — what the launch's [`Link`] needs the tool started with — goes first:
+    /// Codex's `--remote` is a global option, ahead of its `resume` subcommand too.
+    fn launch_argv(&mut self, link: &[String]) -> Vec<String> {
         let mut args = self.recipe.args.clone();
+        args.extend_from_slice(link);
         if let Some(r) = self.agent.as_ref() {
             if let Some(note) = &self.mmux_note {
                 args.extend(r.tool.context_args(note));
@@ -461,6 +547,10 @@ impl Session {
             if let Some(r) = self.agent.as_ref() {
                 args.extend(r.tool.prompt_args(&prompt));
                 self.last_input_at = Some(Instant::now());
+                // A waiter holds until the turn on it has started.
+                if let Some(link) = self.link.as_mut() {
+                    link.expect(&prompt);
+                }
             }
         }
         args
@@ -471,6 +561,7 @@ impl Session {
         if let Some(p) = self.pane.as_mut() {
             p.kill();
         }
+        self.link = None;
     }
 
     /// Kill and drop the pane entirely (used when discarding a dropped process).
@@ -479,11 +570,14 @@ impl Session {
             p.kill();
         }
         self.pane = None;
+        self.link = None;
     }
 
     /// Sidebar subtitle: the program's terminal title, falling back to the last error.
     pub fn subtitle(&self) -> Option<String> {
-        self.title().or_else(|| self.error.clone())
+        // An error on a row comes first: on a running agent it is its lost
+        // connection, which its title would otherwise hide.
+        self.error.clone().or_else(|| self.title())
     }
 
     /// The program's terminal title as shown (sidebar, `mmux ls`/`status`), if it set one.
@@ -516,13 +610,22 @@ impl Session {
             self.screen_working = false;
             self.background = None;
             self.was_busy = false;
+            // Its connection ends with the program (a Codex TUI that quits leaves its
+            // app-server running otherwise).
+            self.link = None;
             return;
         };
         let lines = pane.screen_lines();
         self.screen_working = screen_working(&lines);
         // Claude and Grok wake themselves when background work finishes; each lists
         // that work in its own place and wording.
+        // A ready link reports it instead (`observe_link`), and the footer isn't read.
+        let reported = self
+            .link
+            .as_ref()
+            .is_some_and(|l| l.ready() && l.carries_background());
         self.background = match self.agent.as_ref().map(|r| r.tool) {
+            _ if reported => self.background,
             Some(Tool::Claude) => crate::background::parse(&lines),
             Some(Tool::Grok) => crate::background::parse_grok(&lines),
             _ => None,
@@ -540,6 +643,9 @@ impl Session {
             (Some(at), Some(seen)) if seen.0 == at => Some(seen),
             (Some(at), _) => Some((at, !reminder(at, self.last_working_at.or(self.launched_at)))),
         };
+        if self.observe_link(new_prompt) {
+            return;
+        }
         // Grok notifies only when its terminal reports losing focus, which an mmux pane
         // never does, so mmux raises its notifications for it: when it asks, and when a
         // turn ends with nothing left to wake it. A turn is its `[stop]` footer — its
@@ -563,6 +669,121 @@ impl Session {
         }
     }
 
+    /// Fold in what this agent's [`Link`] has heard, and raise what follows from it: a
+    /// broken connection becomes the row's error, a Codex conversation id its resume
+    /// id, and a Grok agent's question or finished turn the notification Grok itself
+    /// never sends from an mmux pane. Returns whether a ready link has taken over from
+    /// the screen heuristics.
+    fn observe_link(&mut self, new_prompt: bool) -> bool {
+        let screen_idle = !self.screen_busy(TITLE_IDLE);
+        let Some(link) = self.link.as_mut() else {
+            return false;
+        };
+        let pumped = link.pump(self.prompt.is_some());
+        if let Some(why) = pumped.broke {
+            self.error = Some(format!("{} connection lost: {why}", link.via()));
+            self.notes.push(Notify {
+                title: Some("connection lost".into()),
+                body: Some(why),
+            });
+        }
+        if let Some(why) = pumped.quiet {
+            self.error = Some(why);
+            self.link_quiet = true;
+        }
+        if !link.ready() {
+            return matches!(link.phase(), Phase::Broken(_));
+        }
+        if std::mem::take(&mut self.link_quiet) {
+            self.error = None;
+        }
+        // A hook-fed link only hears what the hooks manage to report. A turn it
+        // still takes for running, on a screen that has long shown an idle agent,
+        // means they stopped reaching us: that is a lost connection, and said so.
+        let deaf = link.hears_through_hooks()
+            && link.running()
+            && link.question().is_none()
+            && self.prompt.is_none();
+        match deaf && screen_idle {
+            false => self.link_deaf_since = None,
+            true => {
+                let since = *self.link_deaf_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= LINK_DEAF {
+                    let why = "its screen has long been idle, but no end of its turn was reported";
+                    link.fail(why);
+                    self.error = Some(format!("{} connection lost: {why}", link.via()));
+                    self.link_deaf_since = None;
+                    return true;
+                }
+            }
+        }
+        // The protocol names the conversation outright — no rollout to go looking for.
+        if let (Some(id), Some(r)) = (link.conversation(), self.agent.as_mut()) {
+            if r.tool == Tool::Codex && r.id.as_deref() != Some(id) {
+                r.id = Some(id.to_string());
+            }
+        }
+        if link.carries_background() {
+            self.background = link.background();
+        }
+        let grok = self.agent.as_ref().is_some_and(|r| r.tool == Tool::Grok);
+        let finished = link.take_finished();
+        if grok {
+            let asked = pumped.asked || (new_prompt && link.question().is_none());
+            if asked {
+                let question = match link.question() {
+                    Some(q) => Some(q.text.clone()),
+                    None => self.prompt.as_ref().and_then(|(p, _)| p.question.clone()),
+                };
+                self.notes.push(Notify {
+                    title: Some("needs input".into()),
+                    body: question,
+                });
+            }
+            let asking = link.question().is_some() || self.prompt.is_some();
+            if finished && !asking && self.background.is_none() {
+                self.notes.push(Notify {
+                    title: None,
+                    body: Some("finished".into()),
+                });
+            }
+        }
+        true
+    }
+
+    /// The open question of a ready [`Link`], as what [`asking`](Self::asking) reports.
+    pub fn link_asking(&self) -> Option<Asking> {
+        let q = self.link.as_ref().filter(|l| l.ready())?.question()?;
+        // One with nothing to pick and nothing to type (several questions at once)
+        // is answered on the screen, so the screen is what gets reported.
+        if q.options.is_empty() && !q.free_text {
+            return None;
+        }
+        Some(Asking {
+            since: q.since,
+            prompt: Some(Prompt {
+                question: Some(q.text.clone()),
+                choices: q
+                    .options
+                    .iter()
+                    .enumerate()
+                    .map(|(i, label)| crate::prompt::Choice {
+                        n: i as u32 + 1,
+                        label: label.clone(),
+                        selected: false,
+                    })
+                    .collect(),
+                yes_no: false,
+                keyed: true,
+                // No key to press — but it tells `plan` that words are an answer.
+                write_in: q.free_text.then(String::new),
+                notice: false,
+            }),
+            notification: None,
+            detail: q.detail.clone(),
+        })
+    }
+
     /// What this agent is waiting on someone for, if anything: a question on its screen
     /// (one input just answered gets [`PROMPT_INPUT_GRACE`] to go away), or a bell or
     /// notification it raised that no input has answered yet — unless that was only a
@@ -573,13 +794,35 @@ impl Session {
             .pane
             .as_ref()
             .filter(|p| self.kind == Kind::Agent && p.is_running())?;
+        // A ready link's question is the real one, options and all. Where the link
+        // carries every question, the screen isn't read for them at all; where it
+        // doesn't (Grok's menus), a prompt on screen still counts — but never the
+        // notification latch, which a turn's own end raises too.
+        let linked = self.link.as_ref().filter(|l| l.ready());
+        if let Some(asking) = self.link_asking() {
+            return Some(asking);
+        }
+        if linked.is_some_and(|l| l.carries_questions()) {
+            return None;
+        }
+        // The dialog of a question just answered through the link is still on screen
+        // until the tool takes the answer: it is not a second question.
+        let stale = |since: Instant| {
+            linked.is_some()
+                && self
+                    .link_answered_at
+                    .is_some_and(|at| since <= at && at.elapsed() < ANSWER_LANDS)
+        };
         let answered = pane
             .input_at()
             .is_some_and(|t| t.elapsed() < PROMPT_INPUT_GRACE);
-        let prompt = self.prompt.as_ref().filter(|_| !answered);
+        let prompt = self
+            .prompt
+            .as_ref()
+            .filter(|(_, since)| !answered && !stale(*since));
         let notice = self
             .notice
-            .filter(|&(_, question)| question)
+            .filter(|&(_, question)| question && linked.is_none())
             .and_then(|_| pane.asked());
         let since = match (prompt, &notice) {
             (None, None) => return None,
@@ -591,6 +834,7 @@ impl Session {
             since,
             prompt: prompt.map(|(p, _)| p.clone()),
             notification: notice.and_then(|(_, text)| text),
+            detail: None,
         })
     }
 
@@ -606,16 +850,29 @@ impl Session {
     /// [asking](Self::asking) for someone isn't working whatever its progress or
     /// title say — it's blocked on an answer. See the sidebar's `nav_row`.
     pub fn working(&self, within: Duration) -> bool {
-        self.is_running()
-            && !self.needs_input()
-            && self.pane.as_ref().is_some_and(|p| {
-                agent_working(
-                    &p.title(),
-                    p.progress_active(),
-                    p.title_active(within),
-                    self.screen_working,
-                )
-            })
+        // A link knows: a turn is running, or it isn't. A broken one knows nothing,
+        // and says so on the row instead of guessing.
+        match self.link.as_ref().map(|l| (l.phase(), l.running())) {
+            Some((Phase::Ready, running)) => {
+                return self.is_running() && running && !self.needs_input()
+            }
+            Some((Phase::Broken(_), _)) => return false,
+            _ => {}
+        }
+        self.is_running() && !self.needs_input() && self.screen_busy(within)
+    }
+
+    /// What the screen says about work: progress reports, a busy footer, a title
+    /// still changing. All an agent without a ready link has to go on.
+    fn screen_busy(&self, within: Duration) -> bool {
+        self.pane.as_ref().is_some_and(|p| {
+            agent_working(
+                &p.title(),
+                p.progress_active(),
+                p.title_active(within),
+                self.screen_working,
+            )
+        })
     }
 
     /// Whether this agent is *visibly* working right now — running with an active
@@ -1041,13 +1298,13 @@ read last"#;
     #[test]
     fn mmux_note_goes_before_codex_resume_and_claude_prompt() {
         let mut s = agent("codex", Resume::restored(Tool::Codex, Some("abc".into())));
-        let args = s.launch_argv();
+        let args = s.launch_argv(&[]);
         assert_eq!(args[..2], ["--x", "-c"]);
         assert_eq!(args[3..], ["resume", "abc"]);
 
         let mut s = agent("claude", Resume::restored(Tool::Claude, Some("id".into())));
         s.first_prompt = Some("-p".into());
-        let args = s.launch_argv();
+        let args = s.launch_argv(&[]);
         assert_eq!(
             args,
             [
@@ -1062,6 +1319,6 @@ read last"#;
         );
 
         s.mmux_note = None;
-        assert_eq!(s.launch_argv(), ["--x", "--resume", "id"]);
+        assert_eq!(s.launch_argv(&[]), ["--x", "--resume", "id"]);
     }
 }

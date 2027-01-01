@@ -238,6 +238,7 @@ impl App {
             if let Some(tool) = snap.tool {
                 s.agent = Some(Resume::restored(tool, snap.session_id));
                 s.mmux_note = self.mmux_note(project);
+                s.direct = self.root_cfg().control_direct();
             }
             s.parent = snap.parent.and_then(|p| ids.get(p).copied().flatten());
             ids.push(Some(s.id));

@@ -34,7 +34,11 @@ mmux ls                              # projects (+ agent templates, `Name — de
 mmux status s12                      # state, title, last ~5 non-empty screen lines
 mmux read "Dev server" -n 80         # last 80 lines of output (default 200, -n 0 = all)
 mmux last s12                        # an agent's last reply (Claude/Codex/Pi/Grok: from transcript)
-mmux send s12 "fix the failing test" # paste text, then Enter (--no-enter: don't; `-` = stdin)
+mmux send s12 "fix the failing test" # paste text, then Enter (--no-enter: don't; `-` = stdin);
+                                     #   Codex/Claude/Grok: prints accepted | queued | failed (exit 1)
+                                     #   | unconfirmed (exit 5)
+mmux steer s12 "keep the old API"    # add to the turn it is running (refused when none runs)
+mmux interrupt s12                   # stop the turn it is running
 mmux keys s12 Escape                 # press keys: Enter Escape Tab BTab BSpace Space Up Down Left Right
                                      #   Home End PageUp PageDown Delete Insert F1-F12, C-/M-/S- prefixes
 mmux answer s12 2                    # answer an agent that needs input: choice 2 of its prompt
@@ -71,6 +75,12 @@ mmux reload                          # reload the config live, like R — after 
   notification it raised, until input reaches it) or `idle`
   (`idle 42s`); others are `running`, `stopped`, `exited`, `failed`. A trailing `!` means it rang
   the bell.
+- Codex, Claude and Grok agents have a direct connection behind their TUI: `send` tells you whether
+  the prompt was `accepted`, `queued` or `failed`; `wait` ends when the turn ends; a permission
+  question lists the tool's real choices (`asks:`, `about:`, `choices:`) and `mmux answer` replies
+  to it. A state of `disconnected` means that connection broke — `mmux read` still shows the
+  screen, `mmux restart <t>` reconnects. Never answer a permission question on your own
+  initiative: ask the user unless they told you to.
 - Flags may go anywhere; use `--` before text that starts with a dash: `mmux send s3 -- --help`.
 - `keys`: a recognised key name is pressed, any other word is typed as text.
 - `--prompt` is for `new agent`, `--cmd` for `new terminal`; the other combination is refused.

@@ -8,6 +8,7 @@ mod config;
 mod control;
 mod ctl;
 mod git;
+mod link;
 mod notify;
 mod open;
 mod pane;

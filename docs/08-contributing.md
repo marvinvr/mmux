@@ -63,6 +63,10 @@ the `session.rs` relative executable spawning across effective project/cwd varia
 `ctl.rs` process completion/mapping plus polling over a mock control socket,
 `tests/control_outcome.rs` CLI exit codes/JSON against a fixture socket (no TUI), including `wait --last`,
 `tests/locate.rs` instance discovery against fixture sockets,
+the `link/` adapters — `ws.rs` framing against a fixture server, `codex.rs` thread discovery, turns,
+approvals and failures against a scripted app-server socket, `hooks.rs` event mapping, the waiting
+permission hook and the inert Grok file, `mod.rs` delivery and question state — and
+`tests/link_cli.rs` for `send`/`wait`/`hook` against fixture sockets,
 the `picker.rs` fuzzy score, `notify.rs` escape formatting, the `config/` module (the
 project-over-global `merge` precedence in `config/mod.rs` and the comment-preserving YAML splicer in
 `config/yaml.rs`), `git::parse_change` porcelain parsing
@@ -168,6 +172,16 @@ locally (macOS arm64 native + a static Linux musl build via `cargo-zigbuild`).
 
 ## Planned and Known Limits
 
+- **Direct connections follow three moving targets.** The adapters in `src/link/` were verified
+  live against Codex 0.178.0 (its app-server is labelled experimental), Claude Code 2.1.358 and
+  Grok 1.0.122. Not covered by a live run: Codex's `request_user_input` questions and
+  file-change approvals (fixture-tested only), Claude's `/clear` mid-turn and usage-limit pauses,
+  Grok's `StopFailure`. Grok's permission and question dialogs, every start-up dialog, and menus
+  no hook announces (Claude's plan approval) are still read off the screen. Re-run the live
+  matrix in the PR that raises a supported version: send, steer, a background turn, a permission
+  answered through `mmux answer` and one on screen, interrupt, `last`, resume after a restart,
+  several agents of one tool, and the connection killed mid-turn — on a private tmux server
+  (`TMUX_TMPDIR`), its own `HOME`, and for Grok a scratch `GROK_HOME` with `GROK_AUTH_PATH`.
 - **Persistence covers detach/disconnect only.** tmux keeps the TUI alive across closing the
   terminal or dropping SSH, but a crash of the TUI process or a reboot still loses live panes. The
   planned v2 is a **daemon + thin client** split.
