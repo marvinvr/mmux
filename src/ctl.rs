@@ -1265,6 +1265,10 @@ fn print_human(a: &Args, resp: Response) -> Result<()> {
                 if let Some(q) = p.and_then(|p| p.question.as_deref()) {
                     println!("asks: {q}");
                 }
+                // What it is about tells two "Allow Bash?" in a row apart.
+                if let Some(detail) = &n.detail {
+                    println!("about: {}", crate::control::one_line(detail));
+                }
                 if let Some(c) = p.filter(|p| !p.choices.is_empty()) {
                     println!("choices: {}", crate::prompt::list(&c.choices));
                 }
