@@ -285,6 +285,21 @@ fn wait_ends_when_the_link_says_the_turn_ended() {
     );
     assert_eq!(r.output.status.code(), Some(2), "{}", stdout(&r));
 
+    // A prompt typed in and never heard of again: not "done", and not known — exit 5.
+    let r = ctl(
+        &["wait", "s1"],
+        vec![
+            status(agent("ready", false, Some(("unconfirmed", None)))),
+            last.clone(),
+        ],
+    );
+    assert_eq!(r.output.status.code(), Some(5), "{}", stdout(&r));
+    assert!(
+        stderr(&r).contains("never reported a turn starting"),
+        "{}",
+        stderr(&r)
+    );
+
     // Background work keeps it waiting, unless told not to.
     let mut busy = agent("ready", false, Some(("accepted", None)));
     busy["background"] = json!({"agents": 0, "shells": 1, "monitors": 0, "tasks": 0});

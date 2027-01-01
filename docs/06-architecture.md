@@ -726,9 +726,13 @@ freely — and every tool without an adapter has `link: None` and is read off th
   blocked. So a `Stop` with a prompt queued behind it is held (`Held`), and doubtful states are
   settled by `claude agents --json` — the tool's own busy/idle — run on a thread (`Check`). Grok
   announces a queued prompt's start, so its hold is a short timer, with `idle_prompt` as backstop.
+  An end learnt that way carries no reply: it is reported as a failed end ("never reported"),
+  and `Link` drops its reply at every turn start, so `last` falls back to the transcript rather
+  than serving the turn before.
 - **Delivery is an outcome, not an assumption.** `Link::send` records the prompt as `Pending` (or
   `Queued`, typed behind a running turn) and a `Started` carrying the same words — or the
-  protocol's own answer — makes it `Accepted`/`Failed`; 20 s without either is `Unconfirmed`. The
+  protocol's own answer — makes it `Accepted`/`Failed`; 20 s without either is `Unconfirmed`, which
+  `wait` treats as unknown (exit 5), not as done. The
   client polls `status` for it, so the server never waits. A slash or `!` command is not a prompt
   and is typed untracked.
 - **State comes from events, and a broken link says so.** While a link is `Ready`,

@@ -68,6 +68,7 @@ const MENU_HINTS: &[&str] = &[
     "enter to select",
     "enter to confirm",
     "enter to continue",
+    "enter continue",
     "press enter",
     "to navigate",
     "↑/↓",
@@ -716,6 +717,18 @@ mod tests {
   1/4:select  │  Tab:next option  │  ←/→:scope  │  Ctrl+o:always-approve  │  Ctrl+c:cancel
 ";
 
+    /// Codex's start-up update dialog, which blocks its TUI until answered.
+    const CODEX_UPDATE: &str = "\
+  Update available · 0.178.0 → 0.180.0
+  Release notes: https://github.com/openai/codex/releases/latest
+
+› 1. Update now (runs `sh -c 's=$(curl -fsSL https://chatgpt.com/codex/install.sh) && eval \"$s\"'`)
+  2. Skip
+  3. Skip until next version
+
+  enter continue · esc skip
+";
+
     /// Grok 1.0.122's: a key is skipped, and the always-approve row has none.
     const GROK_PERMISSION_GAPPED: &str = "\
    ◆ Fetch example.com response headers… 1m0s                   1m2s ⇣20.3k [↓][stop]
@@ -832,6 +845,19 @@ The dialog asks: Enter to continue · Esc to cancel
   Shift+Tab:mode  │  Ctrl+x:shortcuts
 ";
         assert_eq!(parse(&screen(grok_done)), None);
+    }
+
+    #[test]
+    fn reads_codex_s_update_dialog() {
+        let p = parse(&screen(CODEX_UPDATE)).unwrap();
+        assert_eq!(
+            p.choices
+                .iter()
+                .map(|c| c.label.as_str())
+                .collect::<Vec<_>>()[1..],
+            ["Skip", "Skip until next version"]
+        );
+        assert!(p.choices[0].selected && p.choices[0].label.starts_with("Update now"));
     }
 
     #[test]

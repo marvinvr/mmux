@@ -122,6 +122,8 @@ pub struct Hooks {
     /// A prompt was typed or submitted while the running turn ran.
     queued: bool,
     held: Option<Held>,
+    /// The reply of the turn whose end is held.
+    held_reply: Option<String>,
     background: Option<Background>,
     waiting: Option<Waiting>,
     asked: u64,
@@ -337,6 +339,7 @@ impl Hooks {
             running: false,
             queued: false,
             held: None,
+            held_reply: None,
             background: None,
             waiting: None,
             asked: 0,
@@ -370,12 +373,16 @@ impl Hooks {
     /// until the tool confirms it — or shows there was nothing left to run.
     fn end(&mut self, reply: Option<String>, failure: Option<String>) {
         self.settle();
-        self.events.push(Event::Ended { reply, failure });
+        self.events.push(Event::Ended {
+            reply: reply.clone(),
+            failure,
+        });
         if !std::mem::take(&mut self.queued) {
             self.running = false;
             self.held = None;
             return;
         }
+        self.held_reply = reply;
         self.events.push(Event::Started { prompt: None });
         self.held = Some(match self.check.as_ref().is_some_and(|c| c.pid.is_some()) {
             true => Held::Checked,
@@ -386,14 +393,21 @@ impl Hooks {
     /// The tool turned out idle after all: whatever was still taken for running —
     /// a held turn, a silent one, background work — is over.
     fn idle(&mut self) {
-        self.held = None;
+        let held = self.held.take().is_some();
         self.queued = false;
         if std::mem::take(&mut self.running) {
             self.settle();
-            self.events.push(Event::Ended {
-                reply: None,
-                failure: None,
-            });
+            // A held end was reported, reply and all: nothing more ran. Any other
+            // turn the tool calls over ended without a word to us — its reply is
+            // not known, and whoever asks is told so.
+            let (reply, failure) = match held {
+                true => (self.held_reply.take(), None),
+                false => (
+                    None,
+                    Some("its end was never reported; the tool says it is idle".to_string()),
+                ),
+            };
+            self.events.push(Event::Ended { reply, failure });
         }
         if self.background.take().is_some() {
             self.events.push(Event::Background(None));
@@ -967,6 +981,17 @@ mod tests {
         fire(&mut h, ev("Stop", json!({"reason": "end_turn"})));
         h.held = Some(Held::Until(Instant::now()));
         assert_eq!(h.poll(), [ended(None, None)]);
+
+        // A turn the tool calls over without any end reported has no known reply.
+        fire(&mut h, ev("UserPromptSubmit", json!({"prompt": "four"})));
+        h.idle();
+        assert_eq!(
+            h.poll(),
+            [ended(
+                None,
+                Some("its end was never reported; the tool says it is idle")
+            )]
+        );
     }
 
     #[test]
@@ -993,7 +1018,13 @@ mod tests {
         // Its idle notification ends a turn whose own end never came.
         fire(&mut h, ev("UserPromptSubmit", json!({"prompt": "again"})));
         let idle = ev("Notification", json!({"notificationType": "idle_prompt"}));
-        assert_eq!(fire(&mut h, idle).1, [ended(None, None)]);
+        assert_eq!(
+            fire(&mut h, idle).1,
+            [ended(
+                None,
+                Some("its end was never reported; the tool says it is idle")
+            )]
+        );
     }
 
     fn permission() -> Value {

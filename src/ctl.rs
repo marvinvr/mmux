@@ -618,10 +618,12 @@ fn link_idle(s: &SessionInfo, background: bool) -> Option<bool> {
     if s.status != "running" {
         return Some(true);
     }
+    // `unconfirmed` too: a prompt went in and nothing was heard of it, which is not
+    // the agent being done (`wait_for` ends on it with the unknown-outcome exit).
     let undelivered = link
         .delivery
         .as_ref()
-        .is_some_and(|d| matches!(d.state.as_str(), "pending" | "queued"));
+        .is_some_and(|d| matches!(d.state.as_str(), "pending" | "queued" | "unconfirmed"));
     Some(
         !link.turn
             && !undelivered
@@ -629,6 +631,19 @@ fn link_idle(s: &SessionInfo, background: bool) -> Option<bool> {
             && !(background && s.background.is_some())
             && s.idle_for_ms.unwrap_or(0) >= LINK_SETTLE.as_millis() as u64,
     )
+}
+
+/// Whether a linked, running agent's last prompt went [unconfirmed](link_idle) and
+/// no turn has been reported since.
+fn unheard(s: &SessionInfo) -> bool {
+    s.status == "running"
+        && s.link.as_ref().is_some_and(|l| {
+            !l.turn
+                && l.state != "broken"
+                && l.delivery
+                    .as_ref()
+                    .is_some_and(|d| d.state == "unconfirmed")
+        })
 }
 
 /// After `send`/`steer`: for an agent with a direct connection, wait for what became
@@ -814,6 +829,17 @@ fn wait_for(
                     why.error.as_deref().unwrap_or("no reason given")
                 )
                 .into());
+            }
+            // A prompt that was typed in and never seen to start a turn: whether the
+            // agent is working on it is not known, so neither is "done".
+            if !exit && unheard(&s.session) {
+                return Err(CallError {
+                    message: format!(
+                        "{id}: its last prompt was typed in, but its {} never reported a turn starting — it may be working unseen. `mmux read {id}` shows its screen",
+                        s.session.link.as_ref().map_or("connection", |l| l.via.as_str())
+                    ),
+                    outcome_unknown: true,
+                });
             }
             let done = if process {
                 process_finished(&s.session)
@@ -1384,7 +1410,8 @@ prints the raw response instead of text.
                                     Claude or Grok agent with a direct connection
                                     answers for the prompt: accepted, queued (behind
                                     its running turn), failed (exit 1) or unconfirmed
-                                    (no turn seen to start: exit 5).
+                                    (no turn seen to start: exit 5, and so does a
+                                    `wait` on it).
     mmux steer <t> <text…>          Add text to the turn an agent is running (Codex:
                                     into the turn; Claude/Grok: typed, taken when
                                     their TUI does). Refused when no turn runs.

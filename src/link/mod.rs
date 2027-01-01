@@ -277,6 +277,8 @@ impl Link {
                     self.running = true;
                     self.failure = None;
                     self.question = None;
+                    // The last reply belongs to a turn that is now history.
+                    self.reply = None;
                     self.confirm(prompt.as_deref());
                 }
                 Event::Ended { reply, failure } => {
@@ -343,6 +345,11 @@ impl Link {
         let Some(sent) = self.sent.as_mut() else {
             return;
         };
+        // A turn starting after a prompt was given up on shows the tool does report:
+        // whatever started it, the agent has taken its input.
+        if matches!(sent.3, Delivery::Unconfirmed) {
+            sent.3 = Delivery::Accepted;
+        }
         if !matches!(sent.3, Delivery::Pending | Delivery::Queued) {
             return;
         }
@@ -507,11 +514,19 @@ impl Link {
     }
 }
 
-/// Whether the prompt a tool reports (`got`) is the one mmux sent. Tools trim and
+/// Whether the prompt a tool reports (`got`) is the one mmux sent. A prompt that
+/// can't be matched is still confirmed by the turn it starts, only later — see
+/// [`Link::confirm`]'s callers. Tools trim and
 /// re-wrap what is pasted, so compare the words, and only a leading stretch of them.
 fn same_prompt(got: &str, sent: &str) -> bool {
     let words = |s: &str| {
-        s.split_whitespace()
+        // Claude reports a pasted multi-line prompt inside `<pasted_content id="…">`
+        // lines of its own.
+        s.lines()
+            .filter(|l| {
+                !l.trim_start().starts_with("<pasted_content") && l.trim() != "</pasted_content>"
+            })
+            .flat_map(str::split_whitespace)
             .take(40)
             .collect::<Vec<_>>()
             .join(" ")
@@ -810,5 +825,10 @@ pub(crate) mod tests {
         ));
         assert!(!same_prompt("", "fix"));
         assert!(!same_prompt("write docs", "fix the parser"));
+        // Claude's wrapping of a pasted multi-line prompt.
+        assert!(same_prompt(
+            "<pasted_content id=\"a1b2\">\nfix the parser\nand the lexer\n</pasted_content>",
+            "fix the parser\nand the lexer"
+        ));
     }
 }

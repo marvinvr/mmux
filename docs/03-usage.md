@@ -759,7 +759,11 @@ What that changes:
   agent: without a connection, `steer` types and `interrupt` presses Escape.
 - **`mmux wait`** ends when the turn ends — the tool's own event — and, for Claude and Grok, when
   the background work it reported is gone too (`--no-background` as before). No settle guess: a
-  prompt still on its way in, a queued one, or a running turn keeps it waiting.
+  prompt still on its way in, a queued one, or a running turn keeps it waiting. After an
+  `unconfirmed` prompt nothing is known about the turn, so `wait` says that and exits `5` instead
+  of calling the agent done. A turn whose end no hook reported, but which the tool itself calls
+  over (`claude agents`), ends the wait too — `mmux status` then notes
+  `last turn ended early: its end was never reported`, and `last` reads the transcript.
 - **Questions carry their real options.** A Codex approval or a Claude permission request arrives
   as data: `asks:` names it, `about:` is the command or file, and `choices:` are the decisions the
   tool offers. `mmux answer` sends the chosen decision over the connection; words instead of a
@@ -769,12 +773,15 @@ What that changes:
   are the tool's decisions, which its on-screen dialog may word or number differently — so the
   report shows no screen beside them. **mmux never answers by itself**: nothing is approved
   unless you, or a caller of `mmux answer`, say so.
-- **`mmux last`** returns the final message the tool delivered (`"source": "link"`); a freshly
-  resumed agent that hasn't finished a turn yet falls back to its transcript.
+- **`mmux last`** returns the final message the tool delivered (`"source": "link"`); while a turn
+  runs, after one that ended without a reply (interrupted, unreported), and for a freshly resumed
+  agent, it falls back to the transcript.
 - **The sidebar** spinner and `?` follow the same state, and `mmux status` adds a `connection:` line.
 
 A connection is `connecting` until the tool speaks (during a start-up dialog such as Claude's trust
-prompt or Codex's "Update available", which mmux still reads off the screen), then `ready`. If it
+prompt or Codex's "Update available", which mmux still reads off the screen — both show as
+`needs-input` and take `mmux answer`; Grok's folder-trust screen is not recognised, press `y` with
+`mmux keys`), then `ready`. If it
 **breaks** — the Codex app-server died, the hooks stopped reporting — the row turns red with the
 reason, `mmux ls` says `disconnected`, and `send`/`wait` fail with it (exit `1`) rather than
 quietly falling back to reading the screen. The agent itself is still there: `mmux read` shows its
