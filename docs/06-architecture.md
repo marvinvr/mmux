@@ -702,7 +702,12 @@ freely — and every tool without an adapter has `link: None` and is read off th
   `availableDecisions` as their options. The server is a child of mmux, not of the pane: dropping
   the link SIGTERMs it and removes its socket, pidfile and log, which is why every pane exit, stop,
   restart and quit — and the `exec` of a self-update — drops links first, and why a fresh mmux
-  holding the control socket reaps pidfiles a crash left behind (`codex::reap_stale`). One thread
+  holding the control socket reaps pidfiles a crash left behind (`codex::reap_stale`). With the
+  control socket off there is no socket stem to name the files by, so `codex::adopt_session`
+  names them after the directory's session all the same (a pid in the name would hide a crash's
+  leftovers from the mmux reopened after it) and reaps likewise. Writes to the server happen on
+  the UI thread under a 300 ms timeout, and a dropped link hangs up without a goodbye frame: a
+  stalled server costs a frame that much, then reads as broken. One thread
   lives in one server: a relaunch must close the old link before opening the new.
 - **Claude Code and Grok: hooks that call home** (`link/hooks.rs`). Neither takes a real user
   prompt from outside, so prompts are still typed; their hooks report the rest by running
@@ -720,19 +725,38 @@ freely — and every tool without an adapter has `link: None` and is read off th
   process polls every 250 ms; it prints a decision only once `mmux answer` chose one, and is sent
   away silently as soon as the question is settled another way (`PostToolUse` for the same tool
   input, `Interrupt`, the turn's end). A hook that stops polling is gone, and its question falls
-  back to the dialog on screen. The tick never blocks on any of this.
+  back to the dialog on screen. The tick never blocks on any of this. Every waiting hook is kept
+  (`Hooks.waiting`, oldest first) and only the oldest unanswered one is put forward as the link's
+  question, so an answer can't reach another request than the one shown; a waiter takes one
+  answer, and `Link::answer` closes the question at once, so a second answer in the same tick
+  finds nothing open. The Grok hook file is only ever refreshed when every command in it is
+  mmux's own (`is_mmux_hook_file`) — anything else of that name, or a symlink, is left alone and
+  the launch goes without a link.
+- **A typed prompt never lands on a dialog.** `send`/`steer` through a hook link are refused while
+  `Session::menu_open` (a link question with options, or any prompt parsed off the screen as it
+  is now), and a typed prompt's Enter is queued as `Deferred.submits`: `flush_deferred_input`
+  re-checks right before writing it and, if a dialog opened in the 150 ms since the paste, drops
+  the Enter and fails the delivery (`Link::reject`). A first prompt (`PendingPrompt`) takes the
+  same guarded Enter. What remains is the few milliseconds between that check and the tool
+  drawing a dialog mmux has not seen yet.
 - **Where hooks are silent, the tool is asked.** Claude fires nothing for a queued prompt that
   starts after a text-only turn, a background task stopped from `/tasks`, or a prompt another hook
   blocked. So a `Stop` with a prompt queued behind it is held (`Held`), and doubtful states are
   settled by `claude agents --json` — the tool's own busy/idle — run on a thread (`Check`). Grok
   announces a queued prompt's start, so its hold is a short timer, with `idle_prompt` as backstop.
+  The held start is `Event::Held`: it keeps the agent running but confirms no delivery — a
+  queued prompt the user cleared must not read as accepted; it ends `unconfirmed`. Grok's ends
+  name their `promptId`, and one for a prompt a newer `UserPromptSubmit` replaced is dropped, so a
+  late `Stop` can't end the turn that followed. The `claude agents` check is killed after 5 s.
   An end learnt that way carries no reply: it is reported as a failed end ("never reported"),
   and `Link` drops its reply at every turn start, so `last` falls back to the transcript rather
   than serving the turn before.
 - **Delivery is an outcome, not an assumption.** `Link::send` records the prompt as `Pending` (or
   `Queued`, typed behind a running turn) and a `Started` carrying the same words — or the
   protocol's own answer — makes it `Accepted`/`Failed`; 20 s without either is `Unconfirmed`, which
-  `wait` treats as unknown (exit 5), not as done. The
+  `wait` treats as unknown (exit 5), not as done. A question marked `lasting` (Codex asking in
+  its final message) outlives its turn; every other one dies with it, and a request settling
+  settles the question carved from it (`req:7` → `req:7:color`). The
   client polls `status` for it, so the server never waits. A slash or `!` command is not a prompt
   and is typed untracked.
 - **State comes from events, and a broken link says so.** While a link is `Ready`,

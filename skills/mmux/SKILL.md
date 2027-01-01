@@ -38,6 +38,8 @@ mmux send s12 "fix the failing test" # paste text, then Enter (--no-enter: don't
                                      #   Codex/Claude/Grok: prints accepted | queued | failed (exit 1)
                                      #   | unconfirmed (exit 5)
 mmux steer s12 "keep the old API"    # add to the turn it is running (refused when none runs)
+                                     #   send/steer are refused while the agent is asking something:
+                                     #   answer that first (`mmux answer`), then send again
 mmux interrupt s12                   # stop the turn it is running
 mmux keys s12 Escape                 # press keys: Enter Escape Tab BTab BSpace Space Up Down Left Right
                                      #   Home End PageUp PageDown Delete Insert F1-F12, C-/M-/S- prefixes

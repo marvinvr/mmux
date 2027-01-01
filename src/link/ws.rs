@@ -14,7 +14,7 @@ use std::time::Duration;
 const MAX_MESSAGE: u64 = 64 * 1024 * 1024;
 /// How long a write may block before the connection counts as stuck. Writes happen
 /// on the UI thread, so this bounds what a wedged server can cost a frame.
-const WRITE_WAIT: Duration = Duration::from_secs(2);
+const WRITE_WAIT: Duration = Duration::from_millis(300);
 
 /// The sending half: cloneable, so the UI thread can write requests while the reader
 /// thread answers pings.
@@ -74,9 +74,8 @@ impl Sender {
         self.frame(0x1, text.as_bytes())
     }
 
-    /// Say goodbye and shut the socket down, which also ends the reader's blocked read.
-    pub fn close(&self) {
-        let _ = self.frame(0x8, &[]);
+    /// Shut the socket down without a word, ending the reader's blocked read.
+    pub fn hang_up(&self) {
         if let Ok(stream) = self.stream.lock() {
             let _ = stream.shutdown(std::net::Shutdown::Both);
         }

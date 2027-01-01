@@ -474,3 +474,57 @@ fn a_hook_with_no_mmux_to_report_to_does_nothing() {
     );
     quiet(r.output);
 }
+
+#[test]
+fn wait_does_not_call_an_agent_done_while_it_asks() {
+    // A question younger than the needs-input settle, the turn already over: not
+    // idle. Once it has lasted, it is reported — exit 3, never 0.
+    let asking = |since_ms: u64| {
+        let mut s = agent("ready", false, Some(("accepted", None)));
+        s["needs_input"] = json!({"since_ms": since_ms, "screen": [],
+            "prompt": {"question": "Which colour?", "choices": [], "yes_no": false,
+                       "keyed": true, "write_in": "", "notice": false}});
+        s
+    };
+    let last =
+        json!({"ok": true, "data": {"id": "s1", "name": "Codex #1", "cwd": "/tmp", "screen": ""}});
+    let r = ctl(
+        &["wait", "s1"],
+        vec![
+            status(asking(450)),
+            last,
+            status(asking(450)),
+            status(asking(900)),
+        ],
+    );
+    assert_eq!(
+        r.output.status.code(),
+        Some(3),
+        "{}{}",
+        stdout(&r),
+        stderr(&r)
+    );
+}
+
+#[test]
+fn ask_fails_when_the_agent_refused_the_prompt() {
+    let refused = agent("ready", false, Some(("failed", Some("no such model"))));
+    let r = ctl(
+        &["ask", "--to", "s1", "again"],
+        vec![
+            status(agent("ready", false, None)),
+            done(agent("ready", false, Some(("pending", None)))),
+            status(refused.clone()),
+            json!({"ok": true, "data": {"id": "s1", "name": "Codex #1", "cwd": "/tmp", "screen": ""}}),
+            status(refused.clone()),
+            status(refused),
+        ],
+    );
+    assert_eq!(r.output.status.code(), Some(1), "{}", stdout(&r));
+    assert!(
+        stderr(&r).contains("the prompt failed: no such model"),
+        "{}",
+        stderr(&r)
+    );
+    assert!(stdout(&r).is_empty(), "no older reply: {}", stdout(&r));
+}

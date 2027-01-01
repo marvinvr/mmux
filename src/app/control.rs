@@ -71,6 +71,8 @@ pub(crate) struct Deferred {
     id: u64,
     due: Instant,
     bytes: Vec<u8>,
+    /// The Enter that submits a typed prompt — see `flush_deferred_input`.
+    submits: bool,
 }
 
 /// A first prompt waiting to be typed into a freshly started agent once its screen
@@ -197,7 +199,7 @@ impl App {
         });
         for (id, text) in ready {
             if let Some(i) = self.sessions.iter().position(|s| s.id == id) {
-                self.type_input(i, &text, true);
+                self.type_prompt(i, &text);
             }
         }
     }
@@ -534,8 +536,17 @@ impl App {
             ));
         }
         // A prompt goes through the agent's link, which answers for its delivery.
-        // Text without its Enter isn't a prompt yet: that is just typing.
-        if enter && self.sessions[i].link.is_some() {
+        // Text without its Enter isn't a prompt yet: that is just typing. Nor is a
+        // bare Enter — it submits whatever is in the input box.
+        if enter && !text.trim().is_empty() && self.sessions[i].link.is_some() {
+            // Only a prompt that is typed can land on a dialog; the protocol's can't.
+            if self.sessions[i]
+                .link
+                .as_ref()
+                .is_some_and(|l| l.hears_through_hooks())
+            {
+                self.no_menu(i)?;
+            }
             let act = self.sessions[i].link.as_mut().map(|l| l.send(text));
             self.act(i, act.transpose()?);
             return self.control_done(i, "sent a prompt to");
@@ -548,7 +559,7 @@ impl App {
     /// key, or nothing — the protocol did it. Either way the agent has new input.
     fn act(&mut self, i: usize, act: Option<Act>) {
         match act {
-            Some(Act::Type(text)) => self.type_input(i, &text, true),
+            Some(Act::Type(text)) => self.type_prompt(i, &text),
             Some(Act::Key(name)) => {
                 if let Some(pane) = self.sessions[i].pane.as_ref() {
                     let modes = KeyModes::of(pane);
@@ -563,6 +574,21 @@ impl App {
             }
             Some(Act::Done) => self.sessions[i].last_input_at = Some(Instant::now()),
             None => {}
+        }
+    }
+
+    /// Refuse to type a prompt into an agent that has a dialog up: pasted text a
+    /// menu ignores leaves the Enter to pick whatever is selected — "Yes, proceed".
+    fn no_menu(&self, i: usize) -> Result<(), String> {
+        let s = &self.sessions[i];
+        match s.menu_open() {
+            true => Err(format!(
+                "“{}” is asking a question — answer it first (`mmux answer {}`, or on its screen); \
+                 a prompt typed now could pick one of its options",
+                s.name,
+                s.handle()
+            )),
+            false => Ok(()),
         }
     }
 
@@ -581,6 +607,13 @@ impl App {
     /// one; typed in otherwise, which is what steering a TUI by hand is.
     fn control_steer(&mut self, i: usize, text: &str) -> Reply {
         self.running_agent(i)?;
+        if self.sessions[i]
+            .link
+            .as_ref()
+            .is_none_or(|l| l.hears_through_hooks())
+        {
+            self.no_menu(i)?;
+        }
         match self.sessions[i].link.as_mut().map(|l| l.steer(text)) {
             Some(act) => self.act(i, Some(act?)),
             None if self.sessions[i].busy() => self.type_input(i, text, true),
@@ -641,6 +674,18 @@ impl App {
         self.control_done(i, &verb)
     }
 
+    /// Type `text` as a prompt: pasted, then an Enter that is held back should a
+    /// dialog open in between (see `flush_deferred_input`).
+    fn type_prompt(&mut self, i: usize, text: &str) {
+        self.type_input(i, text, false);
+        let id = self.sessions[i].id;
+        self.queue_input(id, ENTER_DELAY, b"\r".to_vec());
+        if let Some(d) = self.deferred.last_mut() {
+            d.submits = true;
+        }
+        self.flush_deferred_input();
+    }
+
     /// Paste `text` into session `i` the way a real terminal would, then press Enter
     /// [`ENTER_DELAY`] later as its own write. No-op without a pane.
     fn type_input(&mut self, i: usize, text: &str, enter: bool) {
@@ -696,6 +741,15 @@ impl App {
         )?;
         if let Some(asking) = self.sessions[i].link_asking() {
             return self.answer_link(i, asking, answer, text);
+        }
+        // A question just answered through the link may still be drawn: a second
+        // answer must not go to that dialog as keys, on top of the first.
+        if self.sessions[i].link.is_some()
+            && self.sessions[i]
+                .link_answered_at
+                .is_some_and(|at| at.elapsed() < super::session::ANSWER_LANDS)
+        {
+            return Err("that question has just been answered".into());
         }
         let plan = match text {
             // A keyed menu would take typed letters for keys: write in through its row.
@@ -1240,6 +1294,7 @@ To go ahead, run the same command again with --confirm."
             id,
             due: after + gap,
             bytes,
+            submits: false,
         });
     }
 
@@ -1260,6 +1315,21 @@ To go ahead, run the same command again with --confirm."
                 continue;
             }
             let d = self.deferred.remove(k);
+            // A dialog that opened between a prompt's paste and its Enter would take
+            // that Enter for an answer: it is not pressed, and the prompt not sent.
+            if d.submits {
+                if let Some(s) = self.sessions.iter_mut().find(|s| s.id == d.id) {
+                    if s.menu_open() {
+                        if let Some(link) = s.link.as_mut() {
+                            link.reject(
+                                "a question came up before it was submitted — answer that, check \
+                                 its input box for the text, then send again",
+                            );
+                        }
+                        continue;
+                    }
+                }
+            }
             if let Some(p) = self
                 .sessions
                 .iter()

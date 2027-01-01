@@ -172,6 +172,12 @@ locally (macOS arm64 native + a static Linux musl build via `cargo-zigbuild`).
 
 ## Planned and Known Limits
 
+- **A dialog mmux has not seen yet can still take a typed Enter.** `send`/`steer` to Claude and
+  Grok check for an open dialog before the paste and again before the Enter, but the check reads
+  mmux's copy of the screen; a dialog the tool draws in the milliseconds after it is not covered.
+  Likewise a Codex message-question answered on its screen and through `mmux answer` within the
+  same tick can start two turns. And Codex writes still run on the UI thread (bounded to 300 ms),
+  with up to 300 ms more when a link is dropped while its server is alive.
 - **Direct connections follow three moving targets.** The adapters in `src/link/` were verified
   live against Codex 0.178.0 (its app-server is labelled experimental), Claude Code 2.1.358 and
   Grok 1.0.122. Not covered by a live run: Codex's `request_user_input` questions and

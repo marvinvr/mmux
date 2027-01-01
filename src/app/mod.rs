@@ -344,7 +344,12 @@ impl App {
                     None
                 }
             },
-            false => None,
+            // One mmux per directory is tmux's doing, socket or not: Codex agents
+            // still get their app-servers, and a crash's leftovers must go too.
+            false => {
+                crate::link::codex::adopt_session(&root);
+                None
+            }
         };
         let projects: Vec<Project> = projects.into_iter().map(Project::new).collect();
 

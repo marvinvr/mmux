@@ -58,6 +58,9 @@ pub struct Question {
     pub options: Vec<String>,
     /// Whether free text is an answer too.
     pub free_text: bool,
+    /// Whether it is the turn's own last word, and so stays open past the turn's
+    /// end (Codex asking in its final message). Any other dies with its turn.
+    pub lasting: bool,
     pub since: Instant,
 }
 
@@ -85,6 +88,9 @@ pub enum Event {
     Started {
         prompt: Option<String>,
     },
+    /// A turn is presumed to follow the one that just ended — a prompt was queued
+    /// behind it — though the tool hasn't said so. Running, but nothing confirmed.
+    Held,
     /// The turn ended: its final reply, and why if it did not complete.
     Ended {
         reply: Option<String>,
@@ -274,12 +280,20 @@ impl Link {
                 }
                 Event::Started { prompt } => {
                     self.phase = Phase::Ready;
+                    // A new turn leaves the last one's question behind; a prompt
+                    // added to a running turn does not answer what that turn asks.
+                    if !self.running {
+                        self.question = None;
+                    }
                     self.running = true;
                     self.failure = None;
-                    self.question = None;
                     // The last reply belongs to a turn that is now history.
                     self.reply = None;
                     self.confirm(prompt.as_deref());
+                }
+                Event::Held => {
+                    self.running = true;
+                    self.reply = None;
                 }
                 Event::Ended { reply, failure } => {
                     self.phase = Phase::Ready;
@@ -291,7 +305,7 @@ impl Link {
                     self.failure = failure;
                     // An approval dies with its turn; a question that *is* the
                     // turn's last word (Codex in plan mode) stays open.
-                    if self.question.as_ref().is_some_and(|q| !q.free_text) {
+                    if self.question.as_ref().is_some_and(|q| !q.lasting) {
                         self.question = None;
                     }
                 }
@@ -301,7 +315,18 @@ impl Link {
                     self.question = Some(q);
                 }
                 Event::Settled(id) => {
-                    if id.is_none() || self.question.as_ref().map(|q| &q.id) == id.as_ref() {
+                    // An adapter may extend a request's id for one of its questions
+                    // (`req:7:color`): the request settling settles it.
+                    let same = |q: &Question, id: &str| {
+                        q.id == id
+                            || q.id
+                                .strip_prefix(id)
+                                .is_some_and(|rest| rest.starts_with(':'))
+                    };
+                    if id
+                        .as_deref()
+                        .is_none_or(|id| self.question.as_ref().is_some_and(|q| same(q, id)))
+                    {
                         self.question = None;
                     }
                 }
@@ -505,7 +530,20 @@ impl Link {
     pub fn answer(&mut self, pick: Option<usize>, text: &str) -> Result<Act, String> {
         self.usable()?;
         let question = self.question.clone().ok_or("nothing is being asked")?;
-        self.adapter.answer(&question, pick, text)
+        let act = self.adapter.answer(&question, pick, text)?;
+        // Answered: a second answer before the tool's own word on it arrives must
+        // find nothing open, not send a second reply.
+        self.question = None;
+        Ok(act)
+    }
+
+    /// The prompt on its way in was not submitted after all.
+    pub fn reject(&mut self, why: &str) {
+        if let Some(sent) = self.sent.as_mut() {
+            if matches!(sent.3, Delivery::Pending | Delivery::Queued) {
+                sent.3 = Delivery::Failed(why.to_string());
+            }
+        }
     }
 
     /// Pass a hook call to the adapter.
@@ -667,6 +705,7 @@ pub(crate) mod tests {
             detail: None,
             options: vec!["Yes".into(), "No".into()],
             free_text,
+            lasting: false,
             since: Instant::now(),
         }
     }
@@ -701,6 +740,75 @@ pub(crate) mod tests {
             link.steer("more").is_err(),
             "nothing to steer once it ended"
         );
+    }
+
+    #[test]
+    fn a_presumed_start_confirms_no_queued_prompt() {
+        let (mut link, events) = fake(true);
+        events
+            .borrow_mut()
+            .extend([Event::Ready(None), Event::Started { prompt: None }]);
+        link.pump(false);
+        assert_eq!(link.send("next"), Ok(Act::Type("next".into())));
+        assert_eq!(link.delivery(), Some((1, &Delivery::Queued)));
+        events.borrow_mut().extend([
+            Event::Ended {
+                reply: Some("old".into()),
+                failure: None,
+            },
+            Event::Held,
+        ]);
+        link.pump(false);
+        assert!(link.running());
+        assert_eq!(link.delivery(), Some((1, &Delivery::Queued)));
+        assert_eq!(link.reply(), None, "not the turn before's");
+        // Refused before its Enter: failed, whatever it was waiting for.
+        link.reject("a question came up");
+        assert!(matches!(link.delivery(), Some((1, Delivery::Failed(_)))));
+    }
+
+    #[test]
+    fn a_question_is_answered_once_and_settles_with_its_request() {
+        let (mut link, events) = fake(false);
+        let mut q = question(true);
+        q.id = "req:7:color".into();
+        events.borrow_mut().extend([
+            Event::Ready(None),
+            Event::Started { prompt: None },
+            Event::Asked(q.clone()),
+        ]);
+        link.pump(false);
+        // A prompt added to the running turn doesn't answer what it asks.
+        events.borrow_mut().push(Event::Started { prompt: None });
+        link.pump(false);
+        assert!(link.question().is_some());
+        // Another request settling is not this one; its own is, id suffix or not.
+        events
+            .borrow_mut()
+            .push(Event::Settled(Some("req:70".into())));
+        link.pump(false);
+        assert!(link.question().is_some());
+        events
+            .borrow_mut()
+            .push(Event::Settled(Some("req:7".into())));
+        link.pump(false);
+        assert!(link.question().is_none());
+
+        // Words are an answer to it, but it isn't the turn's last word: it ends with it.
+        events.borrow_mut().push(Event::Asked(q.clone()));
+        link.pump(false);
+        events.borrow_mut().push(Event::Ended {
+            reply: None,
+            failure: None,
+        });
+        link.pump(false);
+        assert!(link.question().is_none());
+
+        // Answered once: a second answer finds nothing open.
+        events.borrow_mut().push(Event::Asked(q));
+        link.pump(false);
+        assert!(link.answer(Some(0), "").is_ok());
+        assert!(link.answer(Some(0), "").is_err());
     }
 
     #[test]
@@ -804,9 +912,11 @@ pub(crate) mod tests {
         assert_eq!(link.failure(), Some("interrupted"));
 
         // A question asked as the turn's last word outlives it.
+        let mut last_word = question(true);
+        last_word.lasting = true;
         events.borrow_mut().extend([
             Event::Started { prompt: None },
-            Event::Asked(question(true)),
+            Event::Asked(last_word),
             Event::Ended {
                 reply: None,
                 failure: None,

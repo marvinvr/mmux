@@ -80,11 +80,43 @@ const GROK_EVENTS: &[&str] = &[
     "Notification",
 ];
 
+/// How long one such check may take before it is killed: the thread asking must
+/// not outlive by much a session that has since closed.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Run `cmd` (stdout piped) and return what it printed, killing it if it isn't
+/// done within `limit`.
+fn output_within(mut cmd: Command, limit: Duration) -> Option<Vec<u8>> {
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    // Read on a thread of its own, so a full pipe can't hold the child back.
+    let reader = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        stdout.read_to_end(&mut out).map(|_| out).ok()
+    });
+    let deadline = Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return reader.join().ok().flatten().filter(|_| status.success());
+            }
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
 /// A question a `mmux hook` process is waiting on.
 struct Waiting {
     id: String,
     tool: String,
     input: Value,
+    /// The question as it is put to whoever answers, once it is this one's turn.
+    question: Question,
     /// What each offered option stands for: the decision to print.
     decisions: Vec<Value>,
     /// The decision `mmux answer` chose, until the hook collects it.
@@ -124,8 +156,16 @@ pub struct Hooks {
     held: Option<Held>,
     /// The reply of the turn whose end is held.
     held_reply: Option<String>,
+    /// Grok: the prompt the running turn belongs to, and the one it replaced
+    /// while that was still running — whose end is yet to arrive.
+    prompt_id: Option<String>,
+    replaced: Option<String>,
     background: Option<Background>,
-    waiting: Option<Waiting>,
+    /// Every `PermissionRequest` hook still waiting, oldest first. Claude can ask for
+    /// several tool calls at once; each answer must reach the call it was given for.
+    waiting: Vec<Waiting>,
+    /// The id of the one put forward as the link's question: the oldest unanswered.
+    shown: Option<String>,
     asked: u64,
     last_event: Instant,
     /// `None` for Grok, which has no such command.
@@ -237,15 +277,51 @@ pub fn grok_hook_file() -> String {
     text
 }
 
+/// Whether a hook file's text is one mmux wrote: every command in it runs
+/// `"$MMUX_HOOK" hook grok`, whatever version wrote it.
+fn is_mmux_hook_file(text: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(text) else {
+        return false;
+    };
+    let commands: Vec<&str> = v["hooks"]
+        .as_object()
+        .into_iter()
+        .flat_map(|events| events.values())
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(|group| group["hooks"].as_array())
+        .flatten()
+        .map(|hook| hook["command"].as_str().unwrap_or_default())
+        .collect();
+    !commands.is_empty()
+        && commands
+            .iter()
+            .all(|c| c.contains(r#""$MMUX_HOOK" hook grok"#))
+}
+
 /// Write (or refresh) mmux's hook file under `home`. Left alone when it already
-/// says the same thing, so a running Grok never sees it change for nothing.
+/// says the same thing, so a running Grok never sees it change for nothing — and
+/// never written over anything mmux didn't write: a file of that name that is the
+/// user's own, or a link to one, stays as it is and the launch goes without.
 fn install_grok_hooks(home: &Path) -> Result<(), String> {
-    let path = home.join("hooks").join("mmux.json");
-    let want = grok_hook_file();
-    if std::fs::read_to_string(&path).is_ok_and(|have| have == want) {
-        return Ok(());
-    }
     let dir = home.join("hooks");
+    let path = dir.join("mmux.json");
+    let want = grok_hook_file();
+    let foreign = || {
+        format!(
+            "{} exists and was not written by mmux — it is left alone; move it to connect Grok",
+            path.display()
+        )
+    };
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if !meta.is_file() => return Err(foreign()),
+        Ok(_) => match std::fs::read_to_string(&path) {
+            Ok(have) if have == want => return Ok(()),
+            Ok(have) if is_mmux_hook_file(&have) => {}
+            _ => return Err(foreign()),
+        },
+        Err(_) => {}
+    }
     std::fs::create_dir_all(&dir)
         .and_then(|()| std::fs::write(&path, want))
         .map_err(|e| format!("couldn't write {}: {e}", path.display()))
@@ -340,8 +416,11 @@ impl Hooks {
             queued: false,
             held: None,
             held_reply: None,
+            prompt_id: None,
+            replaced: None,
             background: None,
-            waiting: None,
+            waiting: Vec::new(),
+            shown: None,
             asked: 0,
             last_event: Instant::now(),
             check,
@@ -352,16 +431,36 @@ impl Hooks {
     /// The waiting question is settled (answered on screen, or its turn is over):
     /// its hook process learns so at its next poll and leaves without a word.
     fn settle(&mut self) {
-        if let Some(w) = self.waiting.take() {
-            self.events.push(Event::Settled(Some(w.id)));
-        }
+        self.waiting.clear();
+        self.show();
     }
 
-    fn start(&mut self, prompt: Option<String>) {
-        // The start a held turn end was waiting for is that queued prompt itself;
-        // any other submitted mid-turn is the tool's to queue (or fold in).
+    /// Put the oldest unanswered waiting question forward as the link's, if it isn't
+    /// already: the one before it is settled, and this one asked.
+    fn show(&mut self) {
+        let head = self.waiting.iter().find(|w| w.answer.is_none());
+        let id = head.map(|w| w.id.clone());
+        if id == self.shown {
+            return;
+        }
+        if let Some(old) = self.shown.take() {
+            self.events.push(Event::Settled(Some(old)));
+        }
+        if let Some(w) = head {
+            let mut question = w.question.clone();
+            question.since = Instant::now();
+            self.events.push(Event::Asked(question));
+        }
+        self.shown = id;
+    }
+
+    /// A prompt was submitted. `queues`: the tool reports it at Enter, so one
+    /// arriving mid-turn is queued behind that turn (Claude). Grok reports a prompt
+    /// only when it starts, which makes any new one the running turn.
+    fn start(&mut self, prompt: Option<String>, queues: bool) {
+        // The start a held turn end was waiting for is that queued prompt itself.
         let awaited = self.held.take().is_some();
-        if self.running && !awaited {
+        if self.running && !awaited && queues {
             self.queued = true;
         }
         self.running = true;
@@ -383,7 +482,9 @@ impl Hooks {
             return;
         }
         self.held_reply = reply;
-        self.events.push(Event::Started { prompt: None });
+        // Presumed, not reported: it keeps the agent "running" but confirms no
+        // delivery — the prompt typed behind the turn may never have been taken.
+        self.events.push(Event::Held);
         self.held = Some(match self.check.as_ref().is_some_and(|c| c.pid.is_some()) {
             true => Held::Checked,
             false => Held::Until(Instant::now() + QUEUE_START),
@@ -423,7 +524,7 @@ impl Hooks {
 
     fn claude(&mut self, name: &str, e: &Value) -> Value {
         match name {
-            "UserPromptSubmit" => self.start(text(&e["prompt"])),
+            "UserPromptSubmit" => self.start(text(&e["prompt"]), true),
             "Stop" => {
                 self.set_background(background(e));
                 self.end(text(&e["last_assistant_message"]), None);
@@ -446,12 +547,13 @@ impl Hooks {
             "PermissionRequest" => return self.ask(e),
             // The tool a question was about has run: it was answered on screen.
             "PostToolUse" | "PostToolUseFailure" => {
-                let same = self.waiting.as_ref().is_some_and(|w| {
+                let same = self.waiting.iter().position(|w| {
                     e["tool_name"].as_str() == Some(&w.tool)
                         && (w.tool == "AskUserQuestion" || e["tool_input"] == w.input)
                 });
-                if same {
-                    self.settle();
+                if let Some(at) = same {
+                    self.waiting.remove(at);
+                    self.show();
                 }
             }
             _ => {}
@@ -466,9 +568,24 @@ impl Hooks {
         }
         let reply = text(field(e, "last_assistant_message", "lastAssistantMessage"));
         let reason = text(&e["reason"]);
+        // An end names the prompt it ends. One for a prompt a newer one was seen
+        // to replace (cancel-and-send, a `Stop` that arrives late) is not the running
+        // turn's. Any other id is let through: not every turn announces its prompt.
+        let id = text(field(e, "prompt_id", "promptId"));
+        let ends = matches!(name, "Stop" | "StopCancelled" | "StopFailure");
+        if ends && id.is_some() && id == self.replaced {
+            self.replaced = None;
+            return Value::Null;
+        }
         match name {
-            "UserPromptSubmit" => self.start(text(&e["prompt"])),
-            // Fired once more as the session closes, for hooks that only observe.
+            "UserPromptSubmit" => {
+                if self.running && self.held.is_none() && self.prompt_id != id {
+                    self.replaced = self.prompt_id.take();
+                }
+                self.prompt_id = id;
+                self.queued = false;
+                self.start(text(&e["prompt"]), false)
+            }
             "Stop" if reason.as_deref() == Some("shutdown") => {}
             "Stop" => {
                 self.set_background(background(e));
@@ -495,7 +612,6 @@ impl Hooks {
 
     /// A `PermissionRequest`: open the question and tell the hook to wait on it.
     fn ask(&mut self, e: &Value) -> Value {
-        self.settle();
         self.asked += 1;
         let id = format!("ask:{}", self.asked);
         let tool = e["tool_name"].as_str().unwrap_or_default().to_string();
@@ -547,38 +663,37 @@ impl Hooks {
             decisions.push(json!({"behavior": "deny", "message": "The user denied this."}));
             (format!("Allow {tool}?"), detail, options, decisions, true)
         };
-        self.events.push(Event::Asked(Question {
-            id: id.clone(),
-            text: question,
-            detail,
-            options,
-            free_text,
-            since: Instant::now(),
-        }));
-        self.waiting = Some(Waiting {
+        self.waiting.push(Waiting {
             id: id.clone(),
             tool,
             input,
+            question: Question {
+                id: id.clone(),
+                text: question,
+                detail,
+                options,
+                free_text,
+                lasting: false,
+                since: Instant::now(),
+            },
             decisions,
             answer: None,
             polled_at: Instant::now(),
         });
+        self.show();
         json!({ "wait": id })
     }
 
     /// A waiting hook asks again: its decision if `mmux answer` chose one, else
     /// whether to keep waiting. `Null` sends it away silently.
     fn poll_waiting(&mut self, id: &str) -> Value {
-        let Some(w) = self.waiting.as_mut().filter(|w| w.id == id) else {
+        let Some(at) = self.waiting.iter().position(|w| w.id == id) else {
             return Value::Null;
         };
-        w.polled_at = Instant::now();
-        match w.answer.take() {
-            Some(answer) => {
-                self.waiting = None;
-                json!({ "output": answer })
-            }
-            None => json!({ "wait": id }),
+        self.waiting[at].polled_at = Instant::now();
+        match self.waiting[at].answer.is_some() {
+            true => json!({ "output": self.waiting.remove(at).answer }),
+            false => json!({ "wait": id }),
         }
     }
 
@@ -588,7 +703,7 @@ impl Hooks {
     /// starts, and never ends).
     fn verify(&mut self) {
         let doubt = matches!(self.held, Some(Held::Checked)) || self.background.is_some();
-        let quiet = self.running && self.waiting.is_none() && self.last_event.elapsed() >= QUIET;
+        let quiet = self.running && self.waiting.is_empty() && self.last_event.elapsed() >= QUIET;
         let Some(check) = self.check.as_mut() else {
             return;
         };
@@ -630,10 +745,11 @@ impl Hooks {
             .current_dir(&check.cwd)
             .envs(&check.env)
             .stdin(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null());
         std::thread::spawn(move || {
-            let busy = cmd.output().ok().and_then(|out| {
-                let sessions: Value = serde_json::from_slice(&out.stdout).ok()?;
+            let busy = output_within(cmd, CHECK_TIMEOUT).and_then(|stdout| {
+                let sessions: Value = serde_json::from_slice(&stdout).ok()?;
                 let me = sessions
                     .as_array()?
                     .iter()
@@ -659,13 +775,8 @@ impl Adapter for Hooks {
             self.idle();
         }
         // A waiting hook that stopped asking is gone; its question is only on screen.
-        if self
-            .waiting
-            .as_ref()
-            .is_some_and(|w| w.polled_at.elapsed() >= POLL_LOST)
-        {
-            self.settle();
-        }
+        self.waiting.retain(|w| w.polled_at.elapsed() < POLL_LOST);
+        self.show();
         self.verify();
         std::mem::take(&mut self.events)
     }
@@ -692,9 +803,13 @@ impl Adapter for Hooks {
     fn answer(&mut self, q: &Question, pick: Option<usize>, text: &str) -> Result<Act, String> {
         let w = self
             .waiting
-            .as_mut()
-            .filter(|w| w.id == q.id)
+            .iter_mut()
+            .find(|w| w.id == q.id)
             .ok_or("that question is no longer open")?;
+        // One answer per question: a second must not replace the first on its way.
+        if w.answer.is_some() {
+            return Err("that question has just been answered".into());
+        }
         let chosen = pick.and_then(|i| w.decisions.get(i)).cloned();
         let decided = if w.tool == "AskUserQuestion" {
             if !q.free_text {
@@ -712,9 +827,9 @@ impl Adapter for Hooks {
             })
         };
         w.answer = Some(decision(decided));
-        // Answered, as far as anyone asking is concerned: the hook collects the
-        // decision at its next poll.
-        self.events.push(Event::Settled(Some(q.id.clone())));
+        // Answered, as far as anyone asking is concerned (the hook collects the
+        // decision at its next poll): the next one waiting, if any, comes forward.
+        self.show();
         Ok(Act::Done)
     }
 
@@ -966,7 +1081,8 @@ mod tests {
         let (_, got) = fire(&mut h, stop.clone());
         assert_eq!(
             got,
-            [ended(Some("1"), None), Event::Started { prompt: None }]
+            [ended(Some("1"), None), Event::Held],
+            "the start is presumed: it must not confirm the queued prompt"
         );
         assert!(h.running && h.held.is_some());
         let (_, got) = fire(&mut h, ev("UserPromptSubmit", json!({"prompt": "two"})));
@@ -991,6 +1107,112 @@ mod tests {
                 None,
                 Some("its end was never reported; the tool says it is idle")
             )]
+        );
+    }
+
+    #[test]
+    fn a_late_stop_for_a_replaced_grok_prompt_does_not_end_the_new_turn() {
+        let mut h = Hooks::new(Tool::Grok, None);
+        let prompt =
+            |text: &str, id: &str| ev("UserPromptSubmit", json!({"prompt": text, "promptId": id}));
+        fire(&mut h, prompt("one", "p1"));
+        assert_eq!(h.send(2, "two"), Ok(Act::Type("two".into())));
+        // B starts before A's Stop arrives: B is the running turn, not a queued one.
+        assert_eq!(fire(&mut h, prompt("two", "p2")).1, [started("two")]);
+        let late = ev(
+            "Stop",
+            json!({"promptId": "p1", "lastAssistantMessage": "1"}),
+        );
+        assert!(fire(&mut h, late).1.is_empty());
+        assert!(h.running && h.held.is_none());
+        let own = ev(
+            "Stop",
+            json!({"promptId": "p2", "lastAssistantMessage": "2"}),
+        );
+        assert_eq!(fire(&mut h, own).1, [ended(Some("2"), None)]);
+        assert!(!h.running);
+    }
+
+    #[test]
+    fn a_hook_file_mmux_did_not_write_is_never_overwritten() {
+        let home =
+            std::env::temp_dir().join(format!("mmux-grokhome-{}", crate::agent::mint_uuid()));
+        let hooks = home.join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let path = hooks.join("mmux.json");
+        // The user's own file of that name.
+        let own = r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"say done"}]}]}}"#;
+        for theirs in [own, "not json at all", ""] {
+            std::fs::write(&path, theirs).unwrap();
+            assert!(install_grok_hooks(&home)
+                .unwrap_err()
+                .contains("not written by mmux"));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs);
+        }
+        // A link, even to a file mmux could have written: its target isn't ours.
+        let target = home.join("elsewhere.json");
+        std::fs::write(&target, grok_hook_file().replace("Stop", "Stop ")).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let before = std::fs::read_to_string(&target).unwrap();
+        assert!(install_grok_hooks(&home).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), before);
+        // An older mmux's file is refreshed.
+        std::fs::remove_file(&path).unwrap();
+        let old = r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"exec \"$MMUX_HOOK\" hook grok"}]}]}}"#;
+        std::fs::write(&path, old).unwrap();
+        install_grok_hooks(&home).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), grok_hook_file());
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn two_permission_requests_are_answered_one_at_a_time_each_its_own() {
+        let mut h = claude();
+        let ask = |cmd: &str| {
+            ev(
+                "PermissionRequest",
+                json!({"tool_name": "Bash", "tool_input": {"command": cmd}}),
+            )
+        };
+        let (_, got) = fire(&mut h, ask("touch a"));
+        let Some(Event::Asked(first)) = got.last() else {
+            panic!("{got:?}")
+        };
+        assert_eq!(first.detail.as_deref(), Some("touch a"));
+        // A second request doesn't replace the one on screen.
+        assert!(fire(&mut h, ask("touch b")).1.is_empty());
+
+        assert_eq!(h.answer(first, Some(0), ""), Ok(Act::Done));
+        // A second answer in the same tick must not overwrite the first.
+        assert!(h.answer(first, Some(1), "").is_err());
+        let got = h.poll();
+        let [Event::Settled(Some(id)), Event::Asked(second)] = &got[..] else {
+            panic!("{got:?}")
+        };
+        assert_eq!((id.as_str(), second.id.as_str()), ("ask:1", "ask:2"));
+        assert_eq!(second.detail.as_deref(), Some("touch b"));
+        // Each hook collects its own decision: the first an allow, the second none yet.
+        let out = h.hook(&json!({"mmux_poll": "ask:1"}));
+        assert!(out["output"].to_string().contains("allow"), "{out}");
+        assert_eq!(
+            h.hook(&json!({"mmux_poll": "ask:2"})),
+            json!({"wait": "ask:2"})
+        );
+    }
+
+    #[test]
+    fn a_check_that_hangs_is_killed() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30").stdout(Stdio::piped());
+        let began = Instant::now();
+        assert_eq!(output_within(cmd, Duration::from_millis(100)), None);
+        assert!(began.elapsed() < Duration::from_secs(5));
+        let mut cmd = Command::new("echo");
+        cmd.arg("hi").stdout(Stdio::piped());
+        assert_eq!(
+            output_within(cmd, Duration::from_secs(5)),
+            Some(b"hi\n".to_vec())
         );
     }
 
@@ -1115,7 +1337,7 @@ mod tests {
 
         // The hook process died (its timeout, a kill): the question is only on screen.
         fire(&mut h, permission());
-        h.waiting.as_mut().unwrap().polled_at = Instant::now() - POLL_LOST;
+        h.waiting[0].polled_at = Instant::now() - POLL_LOST;
         assert_eq!(h.poll(), [Event::Settled(Some("ask:3".into()))]);
         let q = Question {
             id: "ask:3".into(),
@@ -1123,6 +1345,7 @@ mod tests {
             detail: None,
             options: Vec::new(),
             free_text: true,
+            lasting: false,
             since: Instant::now(),
         };
         assert!(h.answer(&q, Some(0), "").is_err());

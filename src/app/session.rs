@@ -38,7 +38,7 @@ const PROMPT_INPUT_GRACE: Duration = Duration::from_millis(750);
 /// How long the dialog of a question answered through the agent's link may stay on
 /// screen before it counts as a question again: the answer travels by the hook's
 /// next poll, and the tool then has to redraw.
-const ANSWER_LANDS: Duration = Duration::from_secs(3);
+pub(crate) const ANSWER_LANDS: Duration = Duration::from_secs(3);
 
 /// How long a hook-fed link's turn may go on "running" while the agent's screen
 /// shows none of the signs of work, before the hooks are taken for lost.
@@ -802,7 +802,13 @@ impl Session {
         if let Some(asking) = self.link_asking() {
             return Some(asking);
         }
-        if linked.is_some_and(|l| l.carries_questions()) {
+        // A question the link has but can't put as options or take words for
+        // (several at once) is answered on the screen, so the screen is read for it
+        // — and it counts as asking even if nothing there can be parsed.
+        let opaque = linked
+            .and_then(|l| l.question())
+            .filter(|q| q.options.is_empty() && !q.free_text);
+        if opaque.is_none() && linked.is_some_and(|l| l.carries_questions()) {
             return None;
         }
         // The dialog of a question just answered through the link is still on screen
@@ -825,7 +831,17 @@ impl Session {
             .filter(|&(_, question)| question && linked.is_none())
             .and_then(|_| pane.asked());
         let since = match (prompt, &notice) {
-            (None, None) => return None,
+            (None, None) => {
+                return opaque.map(|q| Asking {
+                    since: q.since,
+                    prompt: None,
+                    notification: Some(match &q.detail {
+                        Some(detail) => format!("{} ({detail})", q.text),
+                        None => q.text.clone(),
+                    }),
+                    detail: None,
+                })
+            }
             (Some((_, a)), Some((b, _))) => (*a).min(*b),
             (Some((_, a)), None) => *a,
             (None, Some((b, _))) => *b,
@@ -836,6 +852,26 @@ impl Session {
             notification: notice.and_then(|(_, text)| text),
             detail: None,
         })
+    }
+
+    /// Whether a menu or dialog is up that a typed line's Enter could answer: a
+    /// question the link reports with options, or any prompt on the screen as it is
+    /// right now (re-read, not the tick's copy). Typing a prompt into that would be
+    /// mmux approving something nobody approved.
+    pub fn menu_open(&self) -> bool {
+        let Some(pane) = self
+            .pane
+            .as_ref()
+            .filter(|p| self.kind == Kind::Agent && p.is_running())
+        else {
+            return false;
+        };
+        let asked = self
+            .link
+            .as_ref()
+            .and_then(|l| l.question())
+            .is_some_and(|q| !q.options.is_empty() || !q.free_text);
+        asked || crate::prompt::parse(&pane.screen_lines()).is_some()
     }
 
     /// Whether this agent is [asking](Self::asking) for someone — the sidebar's `?`.

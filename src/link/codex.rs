@@ -121,10 +121,30 @@ fn socket_for(handle: &str) -> Result<PathBuf, String> {
 /// What names this mmux's app-server files: its control socket's stem (the tmux
 /// session name), so a reopened session finds what a crashed one left; else its pid.
 fn base() -> String {
+    if let Some(name) = SESSION.get() {
+        return name.clone();
+    }
     crate::control::advertised_socket()
         .and_then(|p| p.file_stem())
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| format!("p{}", std::process::id()))
+}
+
+/// The directory's session name, when this mmux is known to be its only one
+/// without serving a control socket (`control: enabled: false`).
+static SESSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Name this mmux's app-server files after the session rooted at `root` and stop
+/// what a crashed one left there, for an mmux that serves no control socket: a
+/// pid in the names would hide a crash's leftovers from the session reopened after it.
+pub fn adopt_session(root: &Path) {
+    if let Some(stem) = crate::control::socket_path(root)
+        .as_deref()
+        .and_then(Path::file_stem)
+    {
+        let _ = SESSION.set(stem.to_string_lossy().into_owned());
+        reap_stale();
+    }
 }
 
 fn sibling(sock: &Path, ext: &str) -> PathBuf {
@@ -528,6 +548,7 @@ impl Codex {
                         })
                         .unwrap_or_default(),
                     free_text: true,
+                    lasting: true,
                     since: Instant::now(),
                 }));
             }
@@ -601,6 +622,7 @@ impl Codex {
                         .filter_map(|o| o.as_str().map(str::to_string))
                         .collect(),
                     free_text: questions.len() == 1,
+                    lasting: false,
                     since: Instant::now(),
                 }));
                 return;
@@ -632,6 +654,7 @@ impl Codex {
             detail,
             options,
             free_text: false,
+            lasting: false,
             since: Instant::now(),
         }));
     }
@@ -894,8 +917,10 @@ impl Adapter for Codex {
 impl Drop for Codex {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        // No goodbye frame: a server too stuck to read it would hold this up, and
+        // it is about to be stopped anyway.
         if let Some(tx) = self.tx.take() {
-            tx.close();
+            tx.hang_up();
         }
         // SIGTERM first: the server then removes its socket and lock itself.
         if matches!(self.server.try_wait(), Ok(None)) {

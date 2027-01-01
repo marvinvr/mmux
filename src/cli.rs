@@ -499,7 +499,9 @@ CONTROL — drive a running session from scripts and agents
     queued, failed (exit 1) or unconfirmed (exit 5); `wait` ends with the turn
     (and its background work); Codex approvals and Claude permission requests
     arrive with their real choices and `answer` replies over the connection —
-    mmux itself never approves anything. A connection that breaks is shown on
+    mmux itself never approves anything: a prompt is not typed into an agent
+    that is asking a question (answer it first), and a ~/.grok/hooks/mmux.json
+    mmux did not write is left alone. A connection that breaks is shown on
     the row and fails `send`/`wait` rather than falling back to the screen;
     `mmux restart <t>` reconnects. Other agents, start-up dialogs and Grok's
     permission dialogs are read off the screen as before.

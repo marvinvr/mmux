@@ -751,7 +751,13 @@ What that changes:
   behind a running turn — the tool runs it next), `failed` (exit `1`, with the tool's reason) or
   `unconfirmed` (typed, but no turn was seen to start within 20 s: exit `5`). `--json` adds
   `"delivery"`. A slash or `!` command is the TUI's own and is typed as before, with no verdict;
-  so is anything sent with `--no-enter`.
+  so is anything sent with `--no-enter`, and a bare `mmux send <t>` (just Enter). **A prompt is
+  never typed into a dialog:** while a Claude or Grok agent is asking something, `send` and
+  `steer` are refused (exit `1`) — pasted text a menu ignores would leave the Enter to pick
+  whatever is selected, "Yes, proceed" included. If the dialog opens between the paste and its
+  Enter, the Enter is not pressed and the prompt reads `failed`; its text may still sit in the
+  agent's input box. Answer the question, then send again. `mmux ask --to` fails the same way
+  when the agent refuses the prompt, rather than printing an older reply.
 - **`mmux steer <t> <text>`** adds to the turn that is running: Codex takes it into the turn; for
   Claude and Grok it is typed in, and lands when their TUI takes it (`queued`). Without a running
   turn it is refused — use `send`. **`mmux interrupt <t>`** stops the running turn (Codex:
@@ -759,7 +765,8 @@ What that changes:
   agent: without a connection, `steer` types and `interrupt` presses Escape.
 - **`mmux wait`** ends when the turn ends — the tool's own event — and, for Claude and Grok, when
   the background work it reported is gone too (`--no-background` as before). No settle guess: a
-  prompt still on its way in, a queued one, or a running turn keeps it waiting. After an
+  prompt still on its way in, a queued one, a running turn, or a question it has just asked keeps
+  it waiting (a question ends the wait as `needs-input`, exit `3`, never as done). After an
   `unconfirmed` prompt nothing is known about the turn, so `wait` says that and exits `5` instead
   of calling the agent done. A turn whose end no hook reported, but which the tool itself calls
   over (`claude agents`), ends the wait too — `mmux status` then notes
@@ -768,7 +775,10 @@ What that changes:
   as data: `asks:` names it, `about:` is the command or file, and `choices:` are the decisions the
   tool offers. `mmux answer` sends the chosen decision over the connection; words instead of a
   choice decline it with those words as the reason (`mmux answer s3 "use the staging db"`).
-  Claude's `AskUserQuestion` is answered with an option or free text. The dialog stays on the
+  Claude's `AskUserQuestion` is answered with an option or free text. Several permission
+  requests at once are put one at a time, oldest first — the order Claude shows them — and each
+  answer goes to the request it was given for; a second answer to a question just answered is
+  refused. The dialog stays on the
   agent's screen the whole time, and answering it there works exactly as before. These choices
   are the tool's decisions, which its on-screen dialog may word or number differently — so the
   report shows no screen beside them. **mmux never answers by itself**: nothing is approved
@@ -781,7 +791,9 @@ What that changes:
 A connection is `connecting` until the tool speaks (during a start-up dialog such as Claude's trust
 prompt or Codex's "Update available", which mmux still reads off the screen — both show as
 `needs-input` and take `mmux answer`; Grok's folder-trust screen is not recognised, press `y` with
-`mmux keys`), then `ready`. If it
+`mmux keys`), then `ready`. A `~/.grok/hooks/mmux.json` that mmux did not write — your own file of
+that name, or a link to one — is never overwritten: Grok then starts without a connection and the
+row says so. If it
 **breaks** — the Codex app-server died, the hooks stopped reporting — the row turns red with the
 reason, `mmux ls` says `disconnected`, and `send`/`wait` fail with it (exit `1`) rather than
 quietly falling back to reading the screen. The agent itself is still there: `mmux read` shows its

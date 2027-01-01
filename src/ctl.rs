@@ -624,8 +624,11 @@ fn link_idle(s: &SessionInfo, background: bool) -> Option<bool> {
         .delivery
         .as_ref()
         .is_some_and(|d| matches!(d.state.as_str(), "pending" | "queued" | "unconfirmed"));
+    // A question it just asked is not held yet (`is_asking` wants it to last), but
+    // an agent with one open is not done either.
     Some(
         !link.turn
+            && s.needs_input.is_none()
             && !undelivered
             && !s.input_pending
             && !(background && s.background.is_some())
@@ -780,6 +783,7 @@ fn wait_for(
     timeout: Duration,
     settle: Duration,
     background: bool,
+    sent: Option<u64>,
 ) -> Result<WaitEnd, CallError> {
     // An absurd `-t` overflows the clock: that is simply no deadline.
     let deadline = Instant::now().checked_add(timeout);
@@ -827,6 +831,21 @@ fn wait_for(
                     "{id}: its {} connection is lost ({}) — `mmux read {id}` shows its screen, `mmux restart {id}` reconnects",
                     why.via,
                     why.error.as_deref().unwrap_or("no reason given")
+                )
+                .into());
+            }
+            // The prompt this wait is for was refused: there is no turn to wait for,
+            // and the reply on record is an older one.
+            if let Some(d) = s
+                .session
+                .link
+                .as_ref()
+                .and_then(|l| l.delivery.as_ref())
+                .filter(|d| Some(d.seq) == sent && d.state == "failed")
+            {
+                return Err(format!(
+                    "{id}: the prompt failed: {}",
+                    d.error.as_deref().unwrap_or("the agent refused it")
                 )
                 .into());
             }
@@ -897,7 +916,8 @@ fn run_wait_target(a: &Args, ctx: &Ctx, target: &str) -> Result<()> {
     let timeout = a.timeout.unwrap_or(DEFAULT_TIMEOUT);
     let settle = a.settle.unwrap_or(DEFAULT_SETTLE);
     let background = !a.no_background;
-    let (state, timed_out) = match wait_for(ctx, target, a.exit, timeout, settle, background) {
+    let (state, timed_out) = match wait_for(ctx, target, a.exit, timeout, settle, background, None)
+    {
         Ok(WaitEnd::Done(s)) => (s, false),
         Ok(WaitEnd::TimedOut(s)) => (s, true),
         Ok(WaitEnd::NeedsInput(s)) => needs_input_exit(a, &s, None),
@@ -1035,7 +1055,12 @@ fn run_ask(a: &Args, ctx: &Ctx) -> Result<()> {
     let timeout = a.timeout.unwrap_or(DEFAULT_TIMEOUT);
     let settle = a.settle.unwrap_or(DEFAULT_SETTLE);
     let background = !a.no_background;
-    match wait_for(ctx, &id, false, timeout, settle, background) {
+    // Only a prompt sent to an agent that was already there can be refused.
+    let sent = to.as_ref().and_then(|_| {
+        let link = done.session.link.as_ref()?;
+        link.delivery.as_ref().map(|d| d.seq)
+    });
+    match wait_for(ctx, &id, false, timeout, settle, background, sent) {
         Ok(WaitEnd::Done(_)) => {}
         Ok(WaitEnd::NeedsInput(s)) => needs_input_exit(
             a,
@@ -1754,7 +1779,15 @@ mod tests {
             cwd: Some("/outside/project".into()),
             depth: 0,
         };
-        let result = wait_for(&ctx, "TestFlight", exit, timeout, Duration::ZERO, true);
+        let result = wait_for(
+            &ctx,
+            "TestFlight",
+            exit,
+            timeout,
+            Duration::ZERO,
+            true,
+            None,
+        );
         server.join().unwrap();
         std::fs::remove_file(socket).unwrap();
         result
